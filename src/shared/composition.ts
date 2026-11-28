@@ -14,15 +14,19 @@ import {
   type Traits,
 } from './champtable';
 
-/** Kural eşikleri tek yerde: 3b'de veriyle ayarlanacak. */
+/**
+ * Kural eşikleri tek yerde: 3b'de veriyle ayarlanacak.
+ * Ön saf ve kitle kontrolü Riot'un istemcideki 1-3 puanları: "3 olan yok ve 2 olan en çok
+ * maxMedium şampiyon" ise uyarı çıkar.
+ */
 export const RULES = {
-  frontline: { minKnown: 3, total: 4, max: 3 }, // toplam < 4 ve kimsede 3 yoksa
+  frontline: { minKnown: 3, maxMedium: 1 },
   damage: { minKnown: 3, share: 0.75 },
   engage: { them: 6, usDisengagePeel: 5 },
   divers: { count: 2 },
   poke: { them: 6, usEngage: 5 },
   lowEngage: { minKnown: 4, total: 3, max: 3 },
-  lowCc: { minKnown: 4, total: 4 },
+  lowCc: { minKnown: 4, maxMedium: 1 },
   rolePlausible: 0.25, // rol tahmininde ikinci ihtimal bu paydan büyükse "üst ya da orman" yazılır
 } as const;
 
@@ -265,6 +269,19 @@ function buildTeam(slots: SlotInput[], input: CompositionInput, useAssigned: boo
 
 const names = (cs: AnalyzedChampion[]) => cs.map((c) => c.name).join(', ');
 const max = (team: TeamProfile, t: keyof Traits) => Math.max(0, ...team.champions.map((c) => c.traits?.[t] ?? 0));
+const withScore = (team: TeamProfile, t: keyof Traits, v: number) => team.champions.filter((c) => c.traits?.[t] === v);
+
+/** Riot puanında (1-3) "3 olan yok, 2 olan en çok maxMedium" mu; dayanağını da yazar. */
+function riotLow(team: TeamProfile, t: 'frontline' | 'cc', maxMedium: number): { low: boolean; basis: string } {
+  const label = t === 'frontline' ? 'dayanıklılık' : 'kitle kontrolü';
+  const top = withScore(team, t, 3);
+  const mid = withScore(team, t, 2);
+  const list = (cs: AnalyzedChampion[]) => (cs.length ? `${cs.length} (${names(cs)})` : 'yok');
+  return {
+    low: top.length === 0 && mid.length <= maxMedium,
+    basis: `Riot'un ${label} puanı (1-3): 3 olan ${list(top)}, 2 olan ${list(mid)}. Eşik: birinde 3 ya da en az ${maxMedium + 1} şampiyonda 2.`,
+  };
+}
 const remainingText = (n: number) => (n === 1 ? 'Kalan seçimde' : 'Kalan seçimlerde');
 
 function damageBasis(team: TeamProfile): string {
@@ -285,7 +302,8 @@ function damageBasis(team: TeamProfile): string {
 function teamRules(us: TeamProfile, them: TeamProfile): CompositionNote[] {
   const notes: CompositionNote[] = [];
 
-  if (us.counted >= RULES.frontline.minKnown && us.traits.frontline < RULES.frontline.total && max(us, 'frontline') < RULES.frontline.max) {
+  const frontline = riotLow(us, 'frontline', RULES.frontline.maxMedium);
+  if (us.counted >= RULES.frontline.minKnown && frontline.low) {
     notes.push({
       rule: 'no-frontline',
       side: 'us',
@@ -293,7 +311,7 @@ function teamRules(us: TeamProfile, them: TeamProfile): CompositionNote[] {
       text: us.remaining
         ? `Takımında ön saf yok. ${remainingText(us.remaining)} bir tank ya da juggernaut bunu kapatır.`
         : 'Takımında ön saf yok; kavgada hasarı üstlenecek şampiyon az.',
-      basis: `Ön saf puanı toplamı ${us.traits.frontline}, en yüksek ${max(us, 'frontline')} (eşik: toplam ${RULES.frontline.total}, ya da birinde 3).`,
+      basis: frontline.basis,
       tentative: us.tentative,
     });
   }
@@ -311,13 +329,14 @@ function teamRules(us: TeamProfile, them: TeamProfile): CompositionNote[] {
     });
   }
 
-  if (us.counted >= RULES.lowCc.minKnown && us.traits.cc < RULES.lowCc.total) {
+  const cc = riotLow(us, 'cc', RULES.lowCc.maxMedium);
+  if (us.counted >= RULES.lowCc.minKnown && cc.low) {
     notes.push({
       rule: 'low-cc',
       side: 'us',
       level: 'warn',
       text: 'Takımında kitle kontrolü az; kavgada hedef tutmak zorlaşır.',
-      basis: `Kitle kontrolü puanı toplamı ${us.traits.cc} (eşik ${RULES.lowCc.total}).`,
+      basis: cc.basis,
       tentative: us.tentative,
     });
   }

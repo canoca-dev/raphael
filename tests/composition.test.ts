@@ -65,7 +65,9 @@ describe('kompozisyon kuralları', () => {
     const n = a.notes.find((x) => x.rule === 'no-frontline')!;
     expect(n.side).toBe('us');
     expect(n.text).toMatch(/Kalan seçimlerde/);
-    expect(n.basis).toMatch(/toplamı 1/);
+    expect(n.basis).toBe("Riot'un dayanıklılık puanı (1-3): 3 olan yok, 2 olan 1 (Fiora). Eşik: birinde 3 ya da en az 2 şampiyonda 2.");
+    // İki şampiyonda 2 (Fiora, Darius) ön saf sayılır.
+    expect(rules(analyze(team(['Fiora', 'Khazix', 'Darius'])))).not.toContain('no-frontline');
     expect(rules(analyze(team(['Fiora', 'Khazix', 'Syndra', 'Malphite'])))).not.toContain('no-frontline');
   });
 

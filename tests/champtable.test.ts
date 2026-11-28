@@ -29,16 +29,22 @@ describe('şampiyon tablosu (data/champions.csv)', () => {
     expect(extra).toEqual([]);
   });
 
-  // Elle yazılmış tabloda yazım hatalarını yakalamak için tutarlılık kontrolleri.
+  // Tabloda yazım hatalarını yakalamak için tutarlılık kontrolleri.
   it('tanklar dayanıklı, suikastçı ve nişancılar kırılgan', () => {
     const rows = [...table.rows.values()];
     const bad = (cond: (r: (typeof rows)[number]) => boolean) => rows.filter(cond).map((r) => r.key);
     expect(bad((r) => (r.class === 'Vanguard' || r.class === 'Warden') && r.traits.frontline < 2)).toEqual([]);
-    expect(bad((r) => (r.class === 'Assassin' || r.class === 'Marksman' || r.class === 'Artillery') && r.traits.frontline > 1)).toEqual([]);
+    expect(bad((r) => (r.class === 'Assassin' || r.class === 'Marksman' || r.class === 'Artillery') && r.traits.frontline > 2)).toEqual([]);
     expect(bad((r) => (r.class === 'Marksman' || r.class === 'Artillery') && r.traits.range === 0)).toEqual([]);
     expect(bad((r) => r.class === 'Vanguard' && r.traits.engage < 2)).toEqual([]);
     expect(bad((r) => r.class === 'Enchanter' && r.traits.peel < 2)).toEqual([]);
     expect(bad((r) => r.secondClass === r.class)).toEqual([]);
+  });
+
+  it("ön saf Riot'un 1-3 dayanıklılık puanı; kitle kontrolünde yalnız Kai'Sa 0", () => {
+    const rows = [...table.rows.values()];
+    expect(rows.filter((r) => r.traits.frontline < 1).map((r) => r.key)).toEqual([]);
+    expect(rows.filter((r) => r.traits.cc < 1).map((r) => r.key)).toEqual(['Kaisa']);
   });
 
   it('her rolde yeterince şampiyon var (rol tahmini için)', () => {
