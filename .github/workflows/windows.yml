@@ -95,8 +95,14 @@ jobs:
           files=("release/Raphael-Kurulum-$V.exe" release/latest.yml)
           for f in release/*.blockmap; do [ -f "$f" ] && files+=("$f"); done
           # Önce taslak olarak yüklenir, dosyaların hepsi yerindeyken yayımlanır: uygulamalar yarım sürüm görmesin.
+          # Elle verilen eski bir etiket (ör. v0.2.0) son sürümün yerine geçmesin: yalnızca en büyük sürüm "son sürüm" olur.
+          latest=$(gh release view --json tagName -q .tagName 2>/dev/null || true)
+          make_latest=true
+          if [ -n "$latest" ] && ! node -e "process.exit(require('semver').gt(process.argv[1], process.argv[2]) ? 0 : 1)" "$V" "${latest#v}"; then
+            make_latest=false
+          fi
           gh release create "$tag" "${files[@]}" --draft --target "$GITHUB_SHA" --title "Raphael $V" --notes-file notes.md
-          gh release edit "$tag" --draft=false --latest
+          gh release edit "$tag" --draft=false --latest=$make_latest
           echo "Yayımlandı: $tag"
 
       - uses: actions/upload-artifact@v4
