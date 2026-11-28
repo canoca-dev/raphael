@@ -4,7 +4,7 @@
 import tableCsv from '../../data/champions.csv?raw';
 import { parseChampionTable } from '../shared/champtable';
 import { analyzeComposition } from '../shared/composition';
-import type { AppInfo, AppState, ChampSelectState, GamePlayer, PlayerStats, RaphaelBridge, RecentMatch, TeamSide } from '../shared/types';
+import type { AppInfo, AppState, ChampSelectState, GamePlayer, PlayerStats, RaphaelBridge, RecentMatch, TeamSide, UpdateInfo } from '../shared/types';
 
 const V = '15.23.1'; // örnek sürüm; gerçek uygulamada Data Dragon'dan gelir
 
@@ -148,13 +148,33 @@ function gameState(live: boolean): AppState {
 
 const appInfo = (key: AppInfo['key']['status']): AppInfo => ({
   version: '0.2.0',
-  packaged: false,
+  packaged: mockUpdate().state !== 'unsupported',
   key: { status: key, masked: key === 'none' ? undefined : 'RGAPI-1234…ef01', source: 'settings', savedAt: Date.now() - 3600_000 },
   hotkey: 'Control+Z',
   hotkeyActive: false,
   openAtLogin: true,
   showOnChampSelect: true,
+  autoInstallUpdates: true,
+  update: mockUpdate(),
 });
+
+/** Güncelleme bölümünü önizlemek için: &update=unsupported | latest | downloading | ready | error */
+function mockUpdate(): UpdateInfo {
+  const kind = new URLSearchParams(location.search).get('update') ?? 'latest';
+  const notes = ['Seçim ekranına kompozisyon analizi (Aşama 3a) (#3)', 'Ayarlar: Güncellemeleri denetle tuşu ve kendiliğinden kurma (#5)'];
+  switch (kind) {
+    case 'unsupported':
+      return { state: 'unsupported' };
+    case 'downloading':
+      return { state: 'downloading', version: '0.2.14', percent: 42, notes };
+    case 'ready':
+      return { state: 'ready', version: '0.2.14', notes };
+    case 'error':
+      return { state: 'error', checkedAt: Date.now() - 60_000, error: "GitHub'a ulaşılamadı; internet gelince yeniden denenecek." };
+    default:
+      return { state: 'latest', checkedAt: Date.now() - 5 * 60_000 };
+  }
+}
 
 export function mockBridge(kind: string): RaphaelBridge {
   const base: AppState =
@@ -179,7 +199,9 @@ export function mockBridge(kind: string): RaphaelBridge {
     setOptions: async () => undefined,
     openRiotPortal: async () => undefined,
     toggleOverlayMove: async () => undefined,
+    checkForUpdates: async () => ({ ok: true, message: 'Raphael güncel.' }),
     installUpdate: async () => undefined,
+    openReleases: async () => undefined,
     openLog: async () => undefined,
   };
 }
