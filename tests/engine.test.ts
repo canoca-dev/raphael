@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { loadChampionTable } from '../src/main/champdata';
 import { Engine } from '../src/main/engine';
 import type { LcuChampSelectSession } from '../src/main/lcu';
 import type { LiveAllGameData } from '../src/main/live';
@@ -41,12 +42,16 @@ function fakeClient(state: { phase: string; queue: number; live?: LiveAllGameDat
   return { lcu, lcuCalls };
 }
 
-function setup(state: { phase: string; queue: number; live?: LiveAllGameData }, spectator?: unknown) {
+const champions = loadChampionTable();
+
+function setup(state: { phase: string; queue: number; live?: LiveAllGameData }, spectator?: unknown, now?: () => number) {
   const { lcu, lcuCalls } = fakeClient(state);
   const riot = fakeRiot({ spectator });
   const states: AppState[] = [];
   const engine = new Engine({
     ddragon: testDDragon(),
+    champions,
+    now,
     findLcu: async () => ({ port: 1, token: 't' }),
     makeLcu: () => lcu,
     fetchLive: async () => {
@@ -81,6 +86,43 @@ describe('motor', () => {
     expect(riotCalls.some((c) => c.includes('/by-puuid/grupta-degil'))).toBe(true);
     expect(riotCalls.join('\n')).not.toContain('gizli-ama-sizdi');
     expect(engine.state.champSelect!.anonymous).toBe(false);
+  });
+
+  it('seçim ekranında kompozisyon analizi yalnız şampiyonlara bakar', async () => {
+    const { engine } = setup({ phase: 'ChampSelect', queue: 420 });
+    await engine.poll();
+    const cs = engine.state.champSelect!;
+    expect(cs.analysis).toBeDefined();
+    expect(cs.analysis!.us.champions.map((c) => c.name)).toEqual(['Aatrox', 'Lee Sin', 'Ahri']);
+    expect(cs.analysis!.them.champions.map((c) => c.name)).toEqual(['Garen']);
+    // Gizli oyuncuların kimliği ya da adı analize girmez.
+    const json = JSON.stringify(cs.analysis);
+    for (const secret of ['gizli-ama-sizdi', 'grupta-degil', 'rakip', 'Ben#TR1', 'Duo#TR1', 'Takım arkadaşı']) expect(json).not.toContain(secret);
+  });
+
+  it('Sihirdar Vadisi dışında analiz yok', async () => {
+    const { engine } = setup({ phase: 'ChampSelect', queue: 450 });
+    await engine.poll();
+    expect(engine.state.champSelect!.analysis).toBeUndefined();
+    expect(engine.state.champSelect!.analysisOff).toMatch(/Sihirdar Vadisi/);
+  });
+
+  it('seçim ekranında oturum her turda, kuyruk ve grup seyrek okunur', async () => {
+    let t = 0;
+    const { engine, lcuCalls } = setup({ phase: 'ChampSelect', queue: 420 }, undefined, () => t);
+    expect(engine.pollIntervalMs).toBe(3000);
+    for (let i = 0; i < 6; i++) {
+      await engine.poll();
+      t += 500;
+    }
+    expect(engine.pollIntervalMs).toBe(500);
+    const count = (p: string) => lcuCalls.filter((c) => c === p).length;
+    expect(count('/lol-champ-select/v1/session')).toBe(6);
+    expect(count('/lol-lobby/v2/lobby')).toBe(1);
+    expect(count('/lol-gameflow/v1/session')).toBe(1);
+    t += 5000;
+    await engine.poll();
+    expect(count('/lol-lobby/v2/lobby')).toBe(2);
   });
 
   it('yükleme ekranında 10 oyuncunun hepsi spectator ile gelir', async () => {

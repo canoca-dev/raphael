@@ -45,6 +45,12 @@ export function buildChampSelect(
     return { championKey: c?.key, championName: c?.name };
   };
 
+  // Kilitlenmiş seçimler: tamamlanmış "pick" eylemleri. Eylem listesi hiç yoksa (bazı modlar)
+  // seçilmiş şampiyon kilitli sayılır; yalnız ön bildirim (championPickIntent) hiçbir zaman kilitli değildir.
+  const pickActions = (session.actions ?? []).flat().filter((a) => a.type === 'pick');
+  const lockedCells = new Set(pickActions.filter((a) => a.completed && a.championId > 0).map((a) => a.actorCellId));
+  const isLocked = (cellId: number, championId: number) => championId > 0 && (pickActions.length ? lockedCells.has(cellId) : true);
+
   const revealed: RevealedPlayer[] = [];
   const sortedTeam = [...session.myTeam].sort((a, b) => a.cellId - b.cellId);
   const myTeam: ChampSelectPlayer[] = sortedTeam.map((p, index) => {
@@ -64,6 +70,7 @@ export function buildChampSelect(
       isMe,
       championId,
       ...champ(championId),
+      locked: isLocked(p.cellId, p.championId || 0),
       position: p.assignedPosition || undefined,
     };
   });
@@ -71,7 +78,7 @@ export function buildChampSelect(
   // Rakiplerden yalnızca seçtikleri şampiyon (client'ta da görünen bilgi).
   const theirPicks = [...session.theirTeam]
     .sort((a, b) => a.cellId - b.cellId)
-    .map((p) => ({ cellId: p.cellId, championId: p.championId || 0, ...champ(p.championId) }));
+    .map((p) => ({ cellId: p.cellId, championId: p.championId || 0, ...champ(p.championId), locked: (p.championId || 0) > 0 }));
 
   const banIds = new Set<number>([...(session.bans?.myTeamBans ?? []), ...(session.bans?.theirTeamBans ?? [])]);
   for (const group of session.actions ?? []) {

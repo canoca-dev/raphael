@@ -1,0 +1,35 @@
+/* Seçim ekranı kompozisyon analizi */
+.comp { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: grid; gap: 10px; }
+.comp h2 { margin: 0; }
+.comp h3 { margin: 0 0 6px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.comp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; align-items: start; }
+.comp-notes { display: grid; gap: 12px; }
+.comp-list { display: grid; gap: 6px; }
+.comp-note { border-left: 3px solid var(--info); background: var(--panel-2); border-radius: 0 6px 6px 0; padding: 6px 10px; font-size: 13px; line-height: 1.4; }
+.comp-note.is-warn { border-left-color: #e8b04b; }
+.comp-note.tentative { opacity: 0.6; }
+.comp-note .basis { color: var(--muted); font-size: 11px; margin-top: 2px; }
+.comp-foot { margin: 0; }
+
+.comp-profile { display: grid; gap: 5px; }
+.comp-row { display: grid; grid-template-columns: 1fr 118px 1fr; align-items: center; gap: 8px; font-size: 12px; }
+.comp-row.head { color: var(--muted); font-size: 11px; }
+.comp-row.head span:last-child { text-align: right; }
+.comp-label { text-align: center; color: var(--muted); }
+.comp-bar { position: relative; height: 14px; background: var(--panel-2); border-radius: 4px; overflow: hidden; display: flex; }
+.comp-bar .fill { height: 100%; }
+.comp-bar.us { flex-direction: row-reverse; }
+.comp-bar.us .fill { background: rgba(91, 155, 213, 0.75); }
+.comp-bar.them .fill { background: rgba(229, 83, 75, 0.7); }
+.comp-bar .num { position: absolute; top: -1px; font-size: 11px; font-weight: 600; }
+.comp-bar.us .num { left: 6px; }
+.comp-bar.them .num { right: 6px; }
+.comp-dmg { height: 10px; border-radius: 4px; overflow: hidden; display: flex; background: var(--panel-2); }
+.comp-dmg .phys { background: #d08a4a; }
+.comp-dmg .magic { background: #8f7ae0; }
+.phys-text { color: #d08a4a; }
+.magic-text { color: #8f7ae0; }
+
+.picks:not(.small-picks) .pick { width: 108px; }
+.pick .detail { color: var(--muted); font-size: 11px; line-height: 1.3; }
+.sub .tentative { font-style: italic; }

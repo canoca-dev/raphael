@@ -1,5 +1,7 @@
 // Ana süreç (Electron main) ile arayüz arasında paylaşılan tipler.
 
+import type { CompositionAnalysis } from './composition';
+
 export type TeamSide = 'ORDER' | 'CHAOS'; // ORDER = mavi taraf (100), CHAOS = kırmızı taraf (200)
 
 export interface RankInfo {
@@ -64,6 +66,7 @@ export interface ChampSelectPlayer {
   championId: number;
   championKey?: string;
   championName?: string;
+  locked?: boolean; // false: üzerinde duruyor ama kilitlemedi
   position?: string;
   stats?: PlayerStats;
 }
@@ -72,8 +75,12 @@ export interface ChampSelectState {
   queueId?: number;
   anonymous: boolean; // dereceli kuyruk: yalnızca sen ve grubun görünür
   myTeam: ChampSelectPlayer[];
-  theirPicks: { cellId: number; championId: number; championKey?: string; championName?: string }[];
+  theirPicks: { cellId: number; championId: number; championKey?: string; championName?: string; locked?: boolean }[];
   bans: { championId: number; championKey?: string; championName?: string }[];
+  /** Kompozisyon analizi (yalnız Sihirdar Vadisi). Yalnız şampiyonlara bakar, oyuncu verisi içermez. */
+  analysis?: CompositionAnalysis;
+  /** Analiz yoksa nedeni (ör. başka harita, tablo okunamadı). */
+  analysisOff?: string;
 }
 
 export interface LivePlayerStats {

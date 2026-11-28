@@ -19,6 +19,7 @@ import path from 'node:path';
 import { DEFAULT_OVERLAY_HOTKEY, hotkeyProblem, MOVE_HOTKEY, normalizeHotkey } from '../shared/hotkey';
 import { RIOT_PORTAL_URL } from '../shared/riot';
 import type { ActionResult, AppInfo, AppOptions, AppState, KeyStatus } from '../shared/types';
+import { loadChampionTable } from './champdata';
 import { DDragon } from './ddragon';
 import { Engine } from './engine';
 import { buildConfig, cleanKey, findKeyInText, loadEnv, type Config } from './env';
@@ -544,7 +545,7 @@ async function loop() {
     log('error', `Döngü: ${(e as Error).stack ?? e}`);
   } finally {
     // Bir hata olsa da izlemeye devam et.
-    setTimeout(loop, engine.inGame ? 1000 : engine.state.client === 'connected' ? 2000 : 3000);
+    setTimeout(loop, engine.pollIntervalMs);
   }
 }
 
@@ -609,6 +610,7 @@ if (!app.requestSingleInstanceLock()) {
     engine = new Engine({
       ddragon,
       matchStore,
+      champions: loadChampionTable(),
       findLcu: async (allowProcessQuery) => {
         const creds = await locator.find(allowProcessQuery);
         if (creds?.installDir && creds.installDir !== settings.get('lolDir') && creds.installDir !== envConfig.lolPath) {

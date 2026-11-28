@@ -51,6 +51,11 @@ export class DDragon {
     for (const [id, gold] of itemGold) this.itemGold.set(id, gold);
   }
 
+  /** Yüklü sürümdeki bütün şampiyonlar. */
+  champions(): ChampionInfo[] {
+    return [...this.byId.values()];
+  }
+
   champion(id: number | undefined): ChampionInfo | undefined {
     return id ? this.byId.get(id) : undefined;
   }
