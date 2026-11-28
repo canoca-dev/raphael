@@ -1,7 +1,6 @@
 // Yalnızca geliştirme önizlemesi için sahte veri (npm run preview:mock).
 // Adresler: ?mock=champ, ?mock=loading, ?mock=live, ?mock=idle, ?mock=nokey, ?mock=expired;
 // oyun içi pencere için &overlay=1, ayarlar için &view=settings
-import { DEFAULT_SCANNER_SETTINGS, ROUTES } from '../shared/scanner';
 import type { AppInfo, AppState, GamePlayer, PlayerStats, RaphaelBridge, RecentMatch, TeamSide } from '../shared/types';
 
 const V = '15.23.1'; // örnek sürüm; gerçek uygulamada Data Dragon'dan gelir
@@ -140,21 +139,21 @@ const appInfo = (key: AppInfo['key']['status']): AppInfo => ({
   showOnChampSelect: true,
   // Örnek sayılar; gerçek değerler tarayıcı çalışınca gelir.
   scanner: {
-    settings: DEFAULT_SCANNER_SETTINGS,
+    settings: { enabled: true, routes: ['europe', 'asia', 'americas', 'sea'], pauseInGame: true, diskLimitGb: 10 },
     status: {
       state: 'running',
       message: 'Client açık: Avrupa (Türkiye dahil) kotasının yarısı senin isteklerine ayrıldı.',
-      routes: ROUTES.map((r, i) => ({
-        id: r.id,
+      routes: (['europe', 'asia', 'americas', 'sea'] as const).map((id, i) => ({
+        id,
         enabled: true,
         state: 'running',
-        share: r.id === 'europe' ? 0.5 : 0.9,
+        share: id === 'europe' ? 0.5 : 0.9,
         today: 1000 * (i + 1),
         total: 5000 * (i + 1),
         queue: 120,
         players: 40000 * (i + 1),
-        crawled: r.platforms.length - (i % 2),
-        platforms: r.platforms.length,
+        crawled: 4 - (i % 2),
+        platforms: 4,
         limitedToday: 0,
       })),
       totalMatches: 50000,

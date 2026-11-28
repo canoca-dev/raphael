@@ -331,7 +331,9 @@ try {
   check(csText.includes('Garen') && csText.includes('Zed'), 'Rakip seçimleri görünüyor');
   check(csText.includes('Yasuo'), 'Yasaklar görünüyor');
   await main.screenshot({ path: path.join(outDir, '1-secim-ekrani.png') });
-  await new Promise((r) => setTimeout(r, 4000));
+
+  // 2b) Dünya tarayıcısı seçim ekranında kendi bölgendeki kotayı sana bırakır
+  await new Promise((r) => setTimeout(r, Math.max(0, champSelectAt + 5000 - Date.now())));
   // Aşama değişikliği ana döngüyle (2 sn'de bir) fark edilir; havadaki bir istek için 3 sn pay.
   check(scanCalls.some((c) => c.host === 'europe' && c.t > champSelectAt - 15_000 && c.t <= champSelectAt), 'Seçimden hemen önce tarayıcı Avrupa\'ya istek atıyordu (aşağıdaki kontrol anlamlı)');
   const homeDuringCs = scanCalls.filter((c) => c.t > champSelectAt + 3000 && (c.host === 'europe' || c.host === 'tr1'));
