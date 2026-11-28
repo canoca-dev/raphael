@@ -23,6 +23,8 @@ const bridge: RaphaelBridge = {
   toggleOverlayMove: () => ipcRenderer.invoke('overlay:move'),
   installUpdate: () => ipcRenderer.invoke('update:install'),
   openLog: () => ipcRenderer.invoke('log:open'),
+  setScanner: (patch) => ipcRenderer.invoke('scanner:set', patch),
+  openScannerFolder: () => ipcRenderer.invoke('scanner:folder'),
 };
 
 contextBridge.exposeInMainWorld('raphael', bridge);

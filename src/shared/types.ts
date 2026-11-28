@@ -147,6 +147,8 @@ export interface AppInfo {
   openAtLogin: boolean;
   showOnChampSelect: boolean;
   update?: { state: 'downloading' | 'ready'; version: string };
+  /** Dünya maçları tarayıcısı: ayarlar ve arka plan işleminden gelen son durum. */
+  scanner?: { settings: import('./scanner').ScannerSettings; status?: import('./scanner').ScannerStatus };
 }
 
 export interface AppState {
@@ -186,4 +188,6 @@ export interface RaphaelBridge {
   toggleOverlayMove(): Promise<void>;
   installUpdate(): Promise<void>;
   openLog(): Promise<void>;
+  setScanner(patch: Partial<import('./scanner').ScannerSettings>): Promise<ActionResult>;
+  openScannerFolder(): Promise<void>;
 }

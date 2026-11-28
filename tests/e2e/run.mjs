@@ -125,11 +125,86 @@ const liveServer = https.createServer(tls, (req, res) => {
 });
 const livePort = await listen(liveServer);
 
+// ---- Sahte dünya (tarayıcı için): her sunucuda birkaç Zümrüt+ oyuncu ve maçları ----
+// Tarayıcı istekleri adresin önüne sunucu/bölge adı eklenerek gelir: /europe/lol/match/v5/...
+const SCAN_HOSTS = ['americas', 'europe', 'asia', 'sea', 'br1', 'eun1', 'euw1', 'jp1', 'kr', 'la1', 'la2', 'me1', 'na1', 'oc1', 'ru', 'sg2', 'tr1', 'tw2', 'vn2'];
+const PLATFORMS = SCAN_HOSTS.slice(4);
+const scanCalls = [];
+const scanDownloads = new Map();
+let scanLimited = 0;
+const scanStamps = new Map();
+const worldPlayers = Object.fromEntries(PLATFORMS.map((p) => [p, Array.from({ length: 12 }, (_, i) => `w-${p}-${i}`)]));
+const worldMatchesOf = (puuid) => {
+  const [, p, i] = puuid.split('-');
+  return [0, 1, 2].map((k) => `${p.toUpperCase()}_${5000 + ((Number(i) + k) % 12)}`);
+};
+const worldMatch = (id) => {
+  const [plat, n] = id.split('_');
+  const p = plat.toLowerCase();
+  const start = Date.now() - 3600_000;
+  const players = Array.from({ length: 10 }, (_, k) => `w-${p}-${(Number(n) - 5000 + k) % 12}`);
+  return {
+    metadata: { matchId: id },
+    info: {
+      queueId: 420, platformId: plat, gameVersion: '16.3.734.1234', gameDuration: 1700, gameStartTimestamp: start, gameEndTimestamp: start + 1_700_000,
+      teams: [100, 200].map((teamId) => ({ teamId, win: teamId === 100, bans: [{ championId: 157, pickTurn: teamId === 100 ? 1 : 6 }] })),
+      participants: players.map((puuid, k) => ({
+        participantId: k + 1, puuid, teamId: k < 5 ? 100 : 200, championId: [266, 64, 103, 222, 412, 86, 254, 238, 51, 99][k],
+        teamPosition: ['TOP', 'JUNGLE', 'MIDDLE', 'BOTTOM', 'UTILITY'][k % 5], win: k < 5, kills: 5, deaths: 3, assists: 7,
+        totalDamageDealtToChampions: 20000, physicalDamageDealtToChampions: 12000, magicDamageDealtToChampions: 7000, trueDamageDealtToChampions: 1000,
+        item0: 3031, item6: 3363, summoner1Id: 4, summoner2Id: 14,
+        perks: { statPerks: { offense: 5005, flex: 5008, defense: 5011 }, styles: [{ description: 'primaryStyle', style: 8000, selections: [{ perk: 8005 }] }, { description: 'subStyle', style: 8400, selections: [{ perk: 8429 }] }] },
+        challenges: { laneMinionsFirst10Minutes: 70 },
+      })),
+    },
+  };
+};
+
+function handleScan(req, res, host, p, url) {
+  const t = Date.now();
+  scanCalls.push({ host, path: p, t });
+  // Riot gibi katı kota: adres başına 1 sn'de 20, 2 dk'da 100
+  const st = (scanStamps.get(host) ?? []).filter((x) => t - x < 120_000);
+  st.push(t);
+  scanStamps.set(host, st);
+  const c1 = st.filter((x) => t - x < 1000).length;
+  const headers = { 'content-type': 'application/json', 'x-app-rate-limit': '20:1,100:120', 'x-app-rate-limit-count': `${c1}:1,${st.length}:120` };
+  const reply = (status, body) => {
+    res.writeHead(status, headers);
+    res.end(JSON.stringify(body));
+  };
+  if (req.headers['x-riot-token'] !== 'RGAPI-00000000-0000-0000-0000-000000000000') return reply(403, {});
+  if (c1 > 20 || st.length > 100) {
+    scanLimited++;
+    headers['retry-after'] = '1';
+    return reply(429, {});
+  }
+  let m;
+  if (p === '/lol/status/v4/platform-data') return reply(200, {});
+  if ((m = /^\/lol\/league\/v4\/(challenger|grandmaster|master)leagues\/by-queue\/RANKED_SOLO_5x5$/.exec(p))) {
+    const list = m[1] === 'challenger' ? worldPlayers[host].slice(0, 4) : [];
+    return reply(200, { tier: m[1].toUpperCase(), entries: list.map((puuid) => ({ puuid, leaguePoints: 900, rank: 'I' })) });
+  }
+  if ((m = /^\/lol\/league\/v4\/entries\/RANKED_SOLO_5x5\/(DIAMOND|EMERALD)\/(I|II|III|IV)$/.exec(p))) {
+    const page = Number(url.searchParams.get('page') ?? 1);
+    const list = m[1] === 'DIAMOND' && m[2] === 'I' && page === 1 ? worldPlayers[host].slice(4) : [];
+    return reply(200, list.map((puuid) => ({ puuid, tier: 'DIAMOND', rank: 'I', leaguePoints: 50 })));
+  }
+  if ((m = /^\/lol\/match\/v5\/matches\/by-puuid\/([^/]+)\/ids$/.exec(p))) return reply(200, worldMatchesOf(decodeURIComponent(m[1])));
+  if ((m = /^\/lol\/match\/v5\/matches\/([A-Z0-9]+_\d+)$/.exec(p))) {
+    scanDownloads.set(m[1], (scanDownloads.get(m[1]) ?? 0) + 1);
+    return reply(200, worldMatch(m[1]));
+  }
+  return reply(404, {});
+}
+
 // ---- Sahte Riot API + Data Dragon ----
 const riotCalls = [];
 const riot = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
+  const scan = /^\/([a-z0-9]+)(\/.*)$/.exec(p);
+  if (scan && SCAN_HOSTS.includes(scan[1])) return handleScan(req, res, scan[1], scan[2], url);
   riotCalls.push(req.url);
   let m;
   if (p === '/api/versions.json') return send(res, 200, ['15.23.1']);
@@ -210,22 +285,33 @@ try {
   check(true, 'Anahtar yokken ayarlar ekranı açıldı');
   const keyInput = main.getByLabel('Riot API anahtarı');
   await keyInput.fill('RGAPI-buraya-anahtarin');
-  await main.getByRole('button', { name: 'Kaydet' }).click();
+  await main.getByRole('button', { name: 'Kaydet', exact: true }).click();
   await main.getByText('Bu bir Riot API anahtarına benzemiyor').waitFor({ timeout: 10_000 });
   check(true, 'Biçimi bozuk anahtar reddedildi');
   await keyInput.fill('RGAPI-11111111-1111-1111-1111-111111111111');
-  await main.getByRole('button', { name: 'Kaydet' }).click();
+  await main.getByRole('button', { name: 'Kaydet', exact: true }).click();
   await main.getByText('Riot bu anahtarı kabul etmedi').waitFor({ timeout: 10_000 });
   check(true, 'Riot\'un reddettiği (süresi dolmuş) anahtar kaydedilmedi');
   await app.evaluate(async ({ clipboard }, key) => clipboard.writeText(`Your key: ${key}`), KEY);
   await main.getByRole('button', { name: 'Panodan yapıştır' }).click();
-  await main.locator('.pill', { hasText: 'Çalışıyor' }).waitFor({ timeout: 10_000 });
+  await main.locator('#anahtar .pill', { hasText: 'Çalışıyor' }).waitFor({ timeout: 10_000 });
   check(true, 'Panodaki anahtar alındı ve çalışıyor');
   const saved = JSON.parse(fs.readFileSync(path.join(userData, 'settings.json'), 'utf8'));
   if (saved.apiKey?.encrypted) check(!JSON.stringify(saved).includes(KEY), 'Anahtar ayar dosyasında şifreli');
   else console.log('     (bu ortamda şifreleme yok; Windows\'ta DPAPI ile şifrelenir)');
   check((await main.locator('main').innerText()).includes('Ctrl + Z'), 'Varsayılan oyun içi pencere kısayolu Ctrl + Z');
   await main.screenshot({ path: path.join(outDir, '0-ayarlar.png') });
+
+  // 0b) Dünya maçları tarayıcısı: anahtar girilince ayrı arka plan işleminde başlar
+  const scanPanel = main.locator('#dunya');
+  await scanPanel.locator('.pill', { hasText: 'Çalışıyor' }).waitFor({ timeout: 30_000 });
+  await main.waitForFunction(() => /Bugün\s+[1-9]/.test(document.querySelector('#dunya')?.textContent ?? ''), null, { timeout: 40_000 });
+  check(true, 'Dünya maçları tarayıcısı ayrı işlemde çalıştı ve maç indirdi');
+  const dbFile = path.join(userData, 'world', 'matches.db');
+  check(fs.existsSync(dbFile), 'Veritabanı %APPDATA%\\raphael\\world\\matches.db altında oluştu');
+  check(new Set(scanCalls.map((c) => c.host)).size >= 8, `Tarayıcı birden çok bölgeye istek attı (${new Set(scanCalls.map((c) => c.host)).size} adres)`);
+  await scanPanel.scrollIntoViewIfNeeded();
+  await main.screenshot({ path: path.join(outDir, '0b-dunya-maclari.png') });
   await main.getByRole('button', { name: '← Geri' }).click();
 
   // 1) Lobi
@@ -236,6 +322,7 @@ try {
 
   // 2) Dereceli seçim ekranı
   world.phase = 'ChampSelect';
+  const champSelectAt = Date.now();
   await main.getByText('cankut#TR1').waitFor({ timeout: 15_000 });
   await main.getByText('Duo#TR1').waitFor({ timeout: 15_000 });
   await main.getByText('Main (182k puan)').waitFor({ timeout: 15_000 });
@@ -294,8 +381,16 @@ try {
   check(!riotCalls.some((c) => HIDDEN.some((h) => c.includes(h))), 'Seçim sırası boyunca gizli oyuncular için Riot API\'ye istek atılmadı');
   await main.screenshot({ path: path.join(outDir, '1-secim-ekrani.png'), fullPage: true });
 
+  // 2b) Dünya tarayıcısı seçim ekranında kendi bölgendeki kotayı sana bırakır
+  await new Promise((r) => setTimeout(r, Math.max(0, champSelectAt + 5000 - Date.now())));
+  // Aşama değişikliği ana döngüyle (2 sn'de bir) fark edilir; havadaki bir istek için 3 sn pay.
+  check(scanCalls.some((c) => c.host === 'europe' && c.t > champSelectAt - 15_000 && c.t <= champSelectAt), 'Seçimden hemen önce tarayıcı Avrupa\'ya istek atıyordu (aşağıdaki kontrol anlamlı)');
+  const homeDuringCs = scanCalls.filter((c) => c.t > champSelectAt + 3000 && (c.host === 'europe' || c.host === 'tr1'));
+  check(homeDuringCs.length === 0, `Seçim ekranında tarayıcı kendi bölgene (Avrupa/TR) istek atmadı (${homeDuringCs.length})`);
+
   // 3) Yükleme ekranı (oyun API'si henüz kapalı)
   world.phase = 'InProgress';
+  const gameAt = Date.now();
   const loadStart = Date.now();
   await main.locator('.notice', { hasText: 'Yükleme ekranı' }).waitFor({ timeout: 15_000 });
   await main.getByText('Golge#TR1').waitFor({ timeout: 15_000 });
@@ -334,6 +429,9 @@ try {
     await overlay.screenshot({ path: path.join(outDir, '4-oyun-ici-pencere.png') });
   } else check(false, 'Oyun içi pencere bulunamadı');
 
+  const scanInGame = scanCalls.filter((c) => c.t > gameAt + 3000);
+  check(scanInGame.length === 0, `Maç sırasında tarayıcı hiçbir bölgeye istek atmadı (${scanInGame.length})`);
+
   // 5) Oyun bitti
   world.live = false;
   world.phase = 'EndOfGame';
@@ -342,6 +440,9 @@ try {
   check(hidden, 'Oyun bitince oyun içi pencere kapandı');
   await new Promise((r) => setTimeout(r, 2500));
   check(!(await hotkeyRegistered()), 'Oyun bitince Ctrl+Z bırakıldı');
+  const endAt = Date.now();
+  for (let i = 0; i < 40 && !scanCalls.some((c) => c.t > endAt && c.host === 'europe'); i++) await new Promise((r) => setTimeout(r, 250));
+  check(scanCalls.some((c) => c.t > endAt && c.host === 'europe'), 'Maç bitince tarayıcı kendi bölgende devam etti');
 
   // Pencereyi kapatınca uygulama sistem tepsisinde çalışmaya devam eder (tepsi olan ortamlarda)
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.isFocusable())?.close());
@@ -350,6 +451,8 @@ try {
   console.log(`     Ana pencere kapatılınca: ${mainAlive.length ? (mainAlive[0] ? 'açık' : 'gizlendi, tepside çalışıyor') : 'uygulama kapandı (bu ortamda tepsi yok)'}`);
 
   check(lcuUnauthorized === 0, 'Client\'a her istekte doğru şifre gönderildi');
+  check(scanLimited === 0, `Tarayıcı hiç kota aşımı (429) almadı (${scanCalls.length} istek)`);
+  check(scanDownloads.size > 0 && Math.max(...scanDownloads.values()) === 1, `Her maç bir kez indirildi (${scanDownloads.size} maç)`);
   const log = fs.readFileSync(path.join(userData, 'raphael.log'), 'utf8');
   check(!log.includes('ERROR'), 'Günlükte hata yok');
   check(!log.includes('RGAPI-'), 'API anahtarı günlüğe yazılmadı');

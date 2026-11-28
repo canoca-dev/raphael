@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_OVERLAY_HOTKEY, hotkeyProblem, MOVE_HOTKEY, normalizeHotkey } from '../shared/hotkey';
 import { RIOT_PORTAL_URL } from '../shared/riot';
+import { isRouteId, normalizeScannerSettings, type ScannerSettings } from '../shared/scanner';
 import type { ActionResult, AppInfo, AppOptions, AppState, KeyStatus } from '../shared/types';
 import { loadChampionTable } from './champdata';
 import { DDragon } from './ddragon';
@@ -28,6 +29,7 @@ import { fetchLiveData } from './live';
 import { initLog, log, logFile } from './log';
 import { MatchStore } from './matchstore';
 import { RiotApi, type RiotError } from './riot';
+import { ScannerHost } from './scanner/host';
 import { maskKey, SettingsStore } from './settings';
 
 const APP_ID = 'com.canoca.raphael';
@@ -44,6 +46,7 @@ const ddragon = new DDragon();
 let lastDdragonAttempt = -Infinity;
 let engine: Engine;
 let matchStore: MatchStore | undefined;
+let scanner: ScannerHost | undefined;
 
 let mainWindow: BrowserWindow | null = null;
 let overlayWindow: BrowserWindow | null = null;
@@ -114,6 +117,7 @@ function applyKey(key: string | undefined, source: 'settings' | 'env' | undefine
   keySavedAt = key ? savedAt : undefined;
   riot = key ? makeRiot(key, true) : null;
   engine.setRiot(riot);
+  syncScanner();
   log('info', `Riot API anahtarı: ${key ? (source === 'settings' ? 'ayarlarda' : '.env içinde') : 'yok'}`);
   if (!key) setKeyStatus('none');
   else if (knownStatus) setKeyStatus(knownStatus);
@@ -133,6 +137,7 @@ function setKeyStatus(s: KeyStatus) {
   if (s === keyStatus) return;
   keyStatus = s;
   log('info', `Anahtar durumu: ${s}`);
+  syncScanner();
   if (s === 'invalid' && apiKey && notifiedInvalidKey !== apiKey) {
     notifiedInvalidKey = apiKey;
     notify('Riot API anahtarı çalışmıyor', 'Süresi dolmuş olabilir. Yenilemek için tıkla.', () => showMain(true));
@@ -201,6 +206,7 @@ function appInfo(): AppInfo {
     openAtLogin: settings.get('openAtLogin') ?? true,
     showOnChampSelect: settings.get('showOnChampSelect') ?? true,
     update,
+    scanner: { settings: scannerSettings(), status: scanner?.status },
   };
 }
 
@@ -220,6 +226,8 @@ function pushApp() {
 }
 
 function onTransitions(state: AppState) {
+  // Tarayıcı sıra, seçim ve maç sırasında kendi bölgendeki kotayı sana bırakır.
+  scanner?.activity({ phase: state.phase, client: state.client, inGame: engine.inGame });
   // Client açıldı: oynamaya başlamadan anahtarı kontrol et, süresi dolduysa hemen haber ver.
   if (state.client === 'connected' && lastClient !== 'connected') void checkActiveKey();
   if (state.phase === 'ChampSelect' && lastPhase !== 'ChampSelect') revealMainWindow();
@@ -484,6 +492,60 @@ function setOptions(o: AppOptions) {
   pushApp();
 }
 
+// ---- Dünya maçları tarayıcısı (ayrı arka plan işlemi) ----
+
+function scannerSettings(): ScannerSettings {
+  return normalizeScannerSettings(settings.get('scanner'));
+}
+
+function scannerDir() {
+  return path.join(app.getPath('userData'), 'world');
+}
+
+function startScanner() {
+  scanner = new ScannerHost({
+    modulePath: path.join(__dirname, 'scanner', 'worker.js'),
+    init: {
+      type: 'init',
+      dbPath: path.join(scannerDir(), 'matches.db'),
+      home: { platform: envConfig.platform, region: envConfig.region },
+      testBaseUrl: process.env.RAPHAEL_RIOT_BASE_URL, // yalnızca otomatik testler için
+      debugDir: envConfig.debug ? path.join(app.getPath('userData'), 'debug') : undefined,
+    },
+    onStatus: pushApp,
+    // Tarayıcı 403 aldı ve anahtarı yokladı: ana süreç de kendi kontrolünü yapsın, bildirim göstersin.
+    onKeyRejected: () => void checkActiveKey(true).finally(syncScanner),
+    log,
+  });
+  scanner.start();
+  syncScanner();
+}
+
+function syncScanner() {
+  scanner?.configure(apiKey, scannerSettings(), keyStatus);
+}
+
+function setScanner(patch: unknown): ActionResult {
+  if (!patch || typeof patch !== 'object') return { ok: false, message: 'Geçersiz ayar.' };
+  const p = patch as Record<string, unknown>;
+  const cur = scannerSettings();
+  const next: Partial<ScannerSettings> = { ...cur };
+  if (typeof p.enabled === 'boolean') next.enabled = p.enabled;
+  if (typeof p.pauseInGame === 'boolean') next.pauseInGame = p.pauseInGame;
+  if (Array.isArray(p.routes)) next.routes = p.routes.filter(isRouteId);
+  if (p.diskLimitGb !== undefined) {
+    const gb = Number(p.diskLimitGb);
+    if (!Number.isFinite(gb)) return { ok: false, message: 'Disk sınırı bir sayı olmalı.' };
+    next.diskLimitGb = gb;
+  }
+  const normalized = normalizeScannerSettings(next);
+  settings.set({ scanner: normalized });
+  log('info', `Tarayıcı ayarı: ${normalized.enabled ? 'açık' : 'kapalı'}, bölgeler ${normalized.routes.join(',') || 'yok'}, maçta dur ${normalized.pauseInGame}, disk ${normalized.diskLimitGb} GB`);
+  syncScanner();
+  pushApp();
+  return { ok: true };
+}
+
 // ---- Otomatik güncelleme (GitHub Releases) ----
 
 async function initUpdater() {
@@ -569,6 +631,11 @@ function registerIpc() {
   ipcMain.handle('portal:open', () => shell.openExternal(RIOT_PORTAL_URL));
   ipcMain.handle('overlay:move', () => setOverlayMoving(!overlayMoving));
   ipcMain.handle('update:install', () => installUpdate());
+  ipcMain.handle('scanner:set', (_e, patch: unknown) => setScanner(patch));
+  ipcMain.handle('scanner:folder', () => {
+    fs.mkdirSync(scannerDir(), { recursive: true });
+    void shell.openPath(scannerDir());
+  });
   ipcMain.handle('log:open', () => {
     const f = logFile();
     if (f) void shell.openPath(f);
@@ -624,6 +691,7 @@ if (!app.requestSingleInstanceLock()) {
       debugDir: envConfig.debug ? path.join(app.getPath('userData'), 'debug') : undefined,
     });
     await loadKey();
+    startScanner();
 
     registerIpc();
     createWindows();
@@ -641,8 +709,14 @@ if (!app.requestSingleInstanceLock()) {
     quitting = true;
   });
 
-  app.on('will-quit', () => {
+  app.on('will-quit', (e) => {
     globalShortcut.unregisterAll();
     matchStore?.flush();
+    // Tarayıcı veritabanını düzgün kapatsın (en fazla 3 sn), sonra çık.
+    if (scanner?.running) {
+      e.preventDefault();
+      const s = scanner;
+      void s.stop().finally(() => app.quit());
+    }
   });
 }

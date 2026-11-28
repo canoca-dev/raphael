@@ -56,6 +56,16 @@ Source code: https://github.com/canoca-dev/raphael
 - **Ctrl + Shift + F11:** oyun içi pencereyi taşıma modu (ya da **Ayarlar** > **Pencerenin yerini değiştir**). Sürükle, bitince tekrar bas; konum saklanır.
 - Oyun içi pencerenin oyunun üstünde görünmesi için oyun ayarlarında Görüntü > Pencere modu = **Kenarlıksız** seçilmeli. Tam ekranda görünmez.
 
+## Dünya maçları
+
+Raphael arka planda, arayüzden ayrı bir işlemde, dört bölgedeki (Avrupa, Kore ve Japonya, Amerika, Güneydoğu Asya ve Okyanusya) Zümrüt ve üstü oyuncuların Tek/Çift dereceli maçlarını toplar ve `%APPDATA%\raphael\world\matches.db` dosyasında saklar. Seçim önerileri ve build analizi (sonraki aşamalar) bu veriyle çalışacak. Durumu, bölge seçimi, disk sınırı ve ölçümler **Ayarlar** > **Dünya maçları** bölümünde.
+
+- **Nasıl:** her sunucunun Zümrüt+ oyuncu listesi (league-v4) iki günde bir çekilir. Listeden karışık sırayla seçilen oyuncuların son 3 günlük maç kimlikleri alınır, daha önce görülmemiş her maç bir kez indirilir ve yalnız gereken alanlar yazılır (şampiyon, rol, sonuç, eşyalar, rünler, büyüler, hasar türleri, birkaç `challenges` alanı, yasaklar). Oyuncu adları ve puuid'ler maçlarda saklanmaz; yalnız 48 bitlik bir özet tutulur. Maçın kademesi ek istek atmadan bulunur: 10 oyuncudan kaçının Zümrüt+ listesinde olduğu ve ortalama kademeleri yazılır.
+- **Kota:** Riot kotayı bölge başına sayar (günlük ve kişisel anahtarda 1 sn'de 20, 2 dk'da 100). Tarayıcı her bölgede bunun en fazla %90'ını, istekleri eşit aralıklarla yayarak kullanır; Riot'un yanıt başlıklarındaki gerçek sınırı ve sayımı okur, 429 gelirse Retry-After kadar bekler. Bölgelerin gerçekten ayrı sayılıp sayılmadığını da başlıklardan ölçüp **Ölçümler**'de gösterir.
+- **Senin isteklerin önce:** client açıkken kendi bölgende (Avrupa ve TR) kotanın yarısını kullanır; sıra, şampiyon seçimi ve maç sırasında kendi bölgende hiç istek atmaz. **Maç sırasında bütün bölgelerde dur** açıkken (varsayılan) maç boyunca tamamen durur.
+- **Disk:** varsayılan sınır 10 GB. Dolunca en eski yama şampiyon x rol ve koridor eşleşmesi düzeyinde özetlenip ham satırları silinir; en yeni yama silinmez, yalnız o kalırsa tarama durur.
+- **Anahtar:** günlük anahtarla 24 saatte bir durur, yeni anahtar girilince kaldığı yerden devam eder. Riot oyuncu kimliklerini anahtarın projesine göre şifrelediği için kalıcı anahtara geçince oyuncu listesi bir kez kendiliğinden baştan çekilir; maçlar kalır.
+
 ## Riot kuralları (neden bazı şeyler görünmüyor?)
 
 - **Dereceli seçim ekranında anonimlik:** Riot, Tek/Çift (ve güvenli tarafta kalmak için Esnek) seçim ekranında diğer oyuncuların ismini ve istatistiğini göstermeyi uygulamalara yasaklıyor. Burada yalnızca sen ve grubundaki arkadaşların görünür; diğerleri "Takım arkadaşı N" olur ve hiçbir verisi çekilmez. İsimler yükleme ekranında açılır, analiz orada yapılır. Normal oyunlarda client'ın gösterdiği takım arkadaşları seçim ekranında da görünür.
@@ -101,6 +111,7 @@ npm run dist          # Windows kurulum dosyası (Windows'ta), çıktı: release
 | `src/main/riot.ts`, `stats.ts` | Riot API istemcisi, hız sınırı, istatistik ve etiketler |
 | `src/main/main.ts` | Electron pencereleri, sistem tepsisi, kısayollar, anahtar ve güncelleme |
 | `src/main/settings.ts` | Ayarlar ve şifreli anahtar saklama |
+| `src/main/scanner/` | Dünya maçları tarayıcısı: arka plan işlemi (`worker.ts`), tarama (`scanner.ts`), kota (`ratelimit.ts`), veritabanı ve şema (`db.ts`), maçtan alan çıkarma (`extract.ts`) |
 | `src/renderer` | React arayüzü |
 
 ### Bilinen sınırlar ve tahminler
@@ -111,6 +122,8 @@ npm run dist          # Windows kurulum dosyası (Windows'ta), çıktı: release
 - Kompozisyon uyarıları ve şampiyon tablosu elle yazılmış bir ilk taslak; maç verisiyle henüz sınanmadı (Aşama 3b). Rakibin rolü tablodaki rol sırasından tahmin edilir.
 - Seçim ekranında client 500 ms'de bir okunur (kuyruk ve grup bilgisi 5 saniyede bir).
 - Kurulum dosyası imzalı değil; Windows ilk kurulumda uyarı gösterir. Güncellemeler uyarısız iner.
+- Dünya tarayıcısı gerçek Riot API'sine karşı henüz çalıştırılmadı; sahte, kotayı katı uygulayan bir sunucuyla ve sanal saatle test edildi. `challenges` alan adları Riot'un belgesinden alındı, gerçek maçta doğrulanacak (`RAPHAEL_DEBUG=1` ilk indirilen maçı `debug\world-match.json` olarak yazar).
+- Tarama yeni başladığında oyuncu listeleri birkaç saat içinde tamamlanır; bu sürede inen maçlarda bazı oyuncuların kademesi henüz bilinmez (`elo_known` düşük kalır).
 
 ---
 
