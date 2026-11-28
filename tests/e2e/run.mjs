@@ -56,6 +56,28 @@ const champKeys = { 64: ['LeeSin', 'Lee Sin'], 103: ['Ahri', 'Ahri'], 266: ['Aat
 
 const world = { phase: 'Lobby', live: false };
 
+// Seçim ekranı oturumu: kompozisyon analizinin canlı güncellenmesini denemek için adım adım değiştirilir.
+const champSelect = {
+  localPlayerCellId: 1,
+  myTeam: [
+    // Gizli oyuncu, client puuid'i sızdırsa bile uygulama kullanmamalı
+    { cellId: 0, championId: 266, puuid: 'puuid-a3', nameVisibilityType: 'HIDDEN', assignedPosition: 'top' },
+    { cellId: 1, championId: 64, puuid: ME, gameName: 'cankut', tagLine: 'TR1', assignedPosition: 'jungle', nameVisibilityType: 'VISIBLE' },
+    { cellId: 2, championId: 0, championPickIntent: 103, puuid: 'puuid-duo', gameName: 'Duo', tagLine: 'TR1', assignedPosition: 'middle', nameVisibilityType: 'VISIBLE' },
+    { cellId: 3, championId: 0, puuid: '', assignedPosition: 'bottom', nameVisibilityType: 'HIDDEN' },
+    { cellId: 4, championId: 412, puuid: '', assignedPosition: 'utility', nameVisibilityType: 'HIDDEN' },
+  ],
+  theirTeam: [
+    { cellId: 5, championId: 86, puuid: '' },
+    { cellId: 6, championId: 0, puuid: '' },
+    { cellId: 7, championId: 238, puuid: '' },
+    { cellId: 8, championId: 0, puuid: '' },
+    { cellId: 9, championId: 0, puuid: '' },
+  ],
+  actions: [[{ actorCellId: 1, championId: 157, type: 'ban', completed: true }]],
+};
+const extraChamps = { 91: ['Talon', 'Talon'], 134: ['Syndra', 'Syndra'], 89: ['Leona', 'Leona'], 157: ['Yasuo', 'Yasuo'] };
+
 // ---- Sahte LoL client (LCU) ----
 const TOKEN = 'e2e-token';
 let lcuUnauthorized = 0;
@@ -69,27 +91,7 @@ const lcu = https.createServer(tls, (req, res) => {
   if (url === '/lol-summoner/v1/current-summoner') return send(res, 200, { puuid: ME, gameName: 'cankut', tagLine: 'TR1' });
   if (url === '/lol-gameflow/v1/session') return send(res, 200, { gameData: { queue: { id: 420 } } });
   if (url === '/lol-lobby/v2/lobby') return send(res, 200, { members: [{ puuid: ME }, { puuid: 'puuid-duo' }] });
-  if (url === '/lol-champ-select/v1/session' && world.phase === 'ChampSelect') {
-    return send(res, 200, {
-      localPlayerCellId: 1,
-      myTeam: [
-        // Gizli oyuncu, client puuid'i sızdırsa bile uygulama kullanmamalı
-        { cellId: 0, championId: 266, puuid: 'puuid-a3', nameVisibilityType: 'HIDDEN', assignedPosition: 'top' },
-        { cellId: 1, championId: 64, puuid: ME, gameName: 'cankut', tagLine: 'TR1', assignedPosition: 'jungle', nameVisibilityType: 'VISIBLE' },
-        { cellId: 2, championId: 0, championPickIntent: 103, puuid: 'puuid-duo', gameName: 'Duo', tagLine: 'TR1', assignedPosition: 'middle', nameVisibilityType: 'VISIBLE' },
-        { cellId: 3, championId: 0, puuid: '', assignedPosition: 'bottom', nameVisibilityType: 'HIDDEN' },
-        { cellId: 4, championId: 412, puuid: '', assignedPosition: 'utility', nameVisibilityType: 'HIDDEN' },
-      ],
-      theirTeam: [
-        { cellId: 5, championId: 86, puuid: '' },
-        { cellId: 6, championId: 0, puuid: '' },
-        { cellId: 7, championId: 238, puuid: '' },
-        { cellId: 8, championId: 0, puuid: '' },
-        { cellId: 9, championId: 0, puuid: '' },
-      ],
-      actions: [[{ actorCellId: 1, championId: 157, type: 'ban', completed: true }]],
-    });
-  }
+  if (url === '/lol-champ-select/v1/session' && world.phase === 'ChampSelect') return send(res, 200, champSelect);
   if (url.startsWith('/lol-summoner/v2/summoners/puuid/')) return send(res, 200, { puuid: url.split('/').pop(), gameName: 'Sizinti', tagLine: 'X' });
   return send(res, 404, { message: 'yok' });
 });
@@ -132,7 +134,7 @@ const riot = http.createServer((req, res) => {
   let m;
   if (p === '/api/versions.json') return send(res, 200, ['15.23.1']);
   if (p.endsWith('/champion.json')) {
-    return send(res, 200, { data: Object.fromEntries(Object.entries({ ...champKeys, 157: ['Yasuo', 'Yasuo'] }).map(([id, [key, name]]) => [key, { key: id, id: key, name }])) });
+    return send(res, 200, { data: Object.fromEntries(Object.entries({ ...champKeys, ...extraChamps }).map(([id, [key, name]]) => [key, { key: id, id: key, name }])) });
   }
   if (p.endsWith('/item.json')) return send(res, 200, { data: { 1055: { gold: { total: 450 } }, 3031: { gold: { total: 3450 } } } });
   if (req.headers['x-riot-token'] !== 'RGAPI-00000000-0000-0000-0000-000000000000') return send(res, 403, {});
@@ -243,7 +245,54 @@ try {
   check(!riotCalls.some((c) => HIDDEN.some((h) => c.includes(h))), 'Seçim ekranında gizli oyuncular için Riot API\'ye hiç istek atılmadı');
   check(csText.includes('Garen') && csText.includes('Zed'), 'Rakip seçimleri görünüyor');
   check(csText.includes('Yasuo'), 'Yasaklar görünüyor');
-  await main.screenshot({ path: path.join(outDir, '1-secim-ekrani.png') });
+  check((await main.locator('.comp h2').count()) === 1 && csText.includes('Üst · Aatrox · Juggernaut'), 'Kompozisyon analizi ve sınıflar görünüyor');
+  check(csText.includes('Ahri · Patlama büyücüsü (muhtemel)'), 'Kilitlenmemiş seçim "muhtemel" yazıyor');
+
+  // Seçim sırası: her adımda analiz 1 saniye içinde değişmeli.
+  // Arayüzün güvenlik politikası metinden kod çalıştırmayı yasaklıyor; koşullar fonksiyon olarak verilir.
+  const timed = async (label, change, condition, arg) => {
+    const t0 = Date.now();
+    change();
+    try {
+      await main.waitForFunction(condition, arg, { timeout: 5000, polling: 25 });
+      const ms = Date.now() - t0;
+      check(ms < 1000, `${label}: ${ms} ms`);
+    } catch (e) {
+      check(false, `${label}: 5 sn içinde görünmedi (${String(e).slice(0, 120)})`);
+    }
+  };
+  const noteShown = (rule) => !!document.querySelector(`[data-rule="${rule}"]`);
+  const noteGone = (rule) => !document.querySelector(`[data-rule="${rule}"]`);
+  const textShown = (t) => document.body.innerText.includes(t);
+  await timed('Rakip Vi kilitledi, "suikastçı ya da dalıcı" uyarısı çıktı', () => (champSelect.theirTeam[1].championId = 254), noteShown, 'divers');
+  await timed(
+    'Duo Talon üzerinde, alt Jinx kilitledi, "hasarın çoğu fiziksel" uyarısı çıktı',
+    () => {
+      champSelect.myTeam[2].championPickIntent = 91;
+      champSelect.myTeam[3].championId = 222;
+    },
+    noteShown,
+    'one-damage-type',
+  );
+  check(await main.locator('[data-rule="one-damage-type"].tentative').count() === 1, 'Kilitlenmemiş seçime dayanan uyarı soluk');
+  await main.locator('.comp').screenshot({ path: path.join(outDir, '1a-kompozisyon.png') });
+  await timed('Duo Syndra kilitledi, uyarı kalktı', () => (champSelect.myTeam[2].championId = 134), noteGone, 'one-damage-type');
+  await timed(
+    'Rakip Leona ve Caitlyn kilitledi, roller tahmin edildi',
+    () => {
+      champSelect.theirTeam[3].championId = 89;
+      champSelect.theirTeam[4].championId = 51;
+    },
+    textShown,
+    'Öncü tank · muhtemelen destek',
+  );
+  const finalText = await main.locator('main').innerText();
+  check(finalText.includes('Rakipte 2 suikastçı ya da dalıcı var (Vi, Zed)'), 'Uyarı hangi şampiyonlara dayandığını yazıyor');
+  check(finalText.includes('Juggernaut · muhtemelen üst'), 'Rakip Garen için rol tahmini üst');
+  const leaked = [...HIDDEN, ...team.filter((t) => HIDDEN.includes(t.puuid)).map((t) => t.riotId), 'Sizinti'].filter((x) => finalText.includes(x));
+  check(leaked.length === 0, 'Seçim ekranında gizli oyunculardan hiçbir ad ya da kimlik görünmüyor');
+  check(!riotCalls.some((c) => HIDDEN.some((h) => c.includes(h))), 'Seçim sırası boyunca gizli oyuncular için Riot API\'ye istek atılmadı');
+  await main.screenshot({ path: path.join(outDir, '1-secim-ekrani.png'), fullPage: true });
 
   // 3) Yükleme ekranı (oyun API'si henüz kapalı)
   world.phase = 'InProgress';

@@ -145,7 +145,8 @@ export interface LcuChampSelectSession {
 }
 
 export interface LcuGameflowSession {
-  gameData?: { queue?: { id?: number } };
+  gameData?: { queue?: { id?: number; mapId?: number } };
+  map?: { id?: number };
 }
 
 export interface LcuLobby {

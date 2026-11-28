@@ -9,6 +9,8 @@ interface Props {
   position?: string;
   isMe?: boolean;
   hidden?: boolean; // Riot kuralı gereği gizli oyuncu
+  tentative?: boolean; // şampiyonun üzerinde duruyor, kilitlemedi
+  champClass?: string; // kompozisyon tablosundaki sınıf (Türkçe)
   stats?: PlayerStats;
   hasApiKey: boolean;
   queueId?: number;
@@ -29,7 +31,10 @@ export function PlayerCard(p: Props) {
             {p.label}
             {p.isMe && <span className="badge">Sen</span>}
           </div>
-          <div className="sub">{[positionName(p.position), p.championName ?? 'Seçiyor...'].filter(Boolean).join(' · ')}</div>
+          <div className="sub">
+            {[positionName(p.position), p.championName ?? 'Seçiyor...', p.champClass].filter(Boolean).join(' · ')}
+            {p.tentative && p.championName && <span className="tentative"> (muhtemel)</span>}
+          </div>
         </div>
         {s && !s.loading && (
           <div className={`rank ${tierClass(mainRank?.tier)}`}>

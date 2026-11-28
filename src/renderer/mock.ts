@@ -1,7 +1,10 @@
 // Yalnızca geliştirme önizlemesi için sahte veri (npm run preview:mock).
 // Adresler: ?mock=champ, ?mock=loading, ?mock=live, ?mock=idle, ?mock=nokey, ?mock=expired;
 // oyun içi pencere için &overlay=1, ayarlar için &view=settings
-import type { AppInfo, AppState, GamePlayer, PlayerStats, RaphaelBridge, RecentMatch, TeamSide } from '../shared/types';
+import tableCsv from '../../data/champions.csv?raw';
+import { parseChampionTable } from '../shared/champtable';
+import { analyzeComposition } from '../shared/composition';
+import type { AppInfo, AppState, ChampSelectState, GamePlayer, PlayerStats, RaphaelBridge, RecentMatch, TeamSide } from '../shared/types';
 
 const V = '15.23.1'; // örnek sürüm; gerçek uygulamada Data Dragon'dan gelir
 
@@ -49,28 +52,42 @@ const champState: AppState = {
     queueId: 420,
     anonymous: true,
     myTeam: [
-      { cellId: 0, label: 'Takım arkadaşı 1', revealed: false, isMe: false, championId: 266, championKey: 'Aatrox', championName: 'Aatrox', position: 'TOP' },
+      { cellId: 0, label: 'Takım arkadaşı 1', revealed: false, isMe: false, championId: 266, championKey: 'Aatrox', championName: 'Aatrox', position: 'TOP', locked: true },
       {
-        cellId: 1, label: 'cankut#TR1', revealed: true, isMe: true, championId: 64, championKey: 'LeeSin', championName: 'Lee Sin', position: 'JUNGLE',
+        cellId: 1, label: 'cankut#TR1', revealed: true, isMe: true, championId: 64, championKey: 'LeeSin', championName: 'Lee Sin', position: 'JUNGLE', locked: true,
         stats: stats('PLATINUM', 'IV', 'WWWLWRLW', 'LeeSin', 64, 64000, [{ kind: 'good', text: '3 galibiyet serisi' }]),
       },
       {
-        cellId: 2, label: 'Duo#TR1', revealed: true, isMe: false, championId: 103, championKey: 'Ahri', championName: 'Ahri', position: 'MIDDLE',
+        cellId: 2, label: 'Duo#TR1', revealed: true, isMe: false, championId: 103, championKey: 'Ahri', championName: 'Ahri', position: 'MIDDLE', locked: false,
         stats: stats('GOLD', 'I', 'LLLWLWWL', 'Ahri', 103, 4000, [{ kind: 'bad', text: 'Bu şampiyonda az deneyim' }, { kind: 'bad', text: 'Son 3 maçını kaybetti' }]),
       },
       { cellId: 3, label: 'Takım arkadaşı 4', revealed: false, isMe: false, championId: 0, position: 'BOTTOM' },
-      { cellId: 4, label: 'Takım arkadaşı 5', revealed: false, isMe: false, championId: 412, championKey: 'Thresh', championName: 'Thresh', position: 'UTILITY' },
+      { cellId: 4, label: 'Takım arkadaşı 5', revealed: false, isMe: false, championId: 412, championKey: 'Thresh', championName: 'Thresh', position: 'UTILITY', locked: true },
     ],
     theirPicks: [
-      { cellId: 5, championId: 86, championKey: 'Garen', championName: 'Garen' },
-      { cellId: 6, championId: 0 },
-      { cellId: 7, championId: 238, championKey: 'Zed', championName: 'Zed' },
-      { cellId: 8, championId: 0 },
+      { cellId: 5, championId: 86, championKey: 'Garen', championName: 'Garen', locked: true },
+      { cellId: 6, championId: 254, championKey: 'Vi', championName: 'Vi', locked: true },
+      { cellId: 7, championId: 238, championKey: 'Zed', championName: 'Zed', locked: true },
+      { cellId: 8, championId: 89, championKey: 'Leona', championName: 'Leona', locked: true },
       { cellId: 9, championId: 0 },
     ],
     bans: [{ championId: 157, championKey: 'Yasuo', championName: 'Yasuo' }],
   },
 };
+
+// Önizlemede de gerçek tablo ve gerçek kurallar kullanılır.
+function withAnalysis(cs: ChampSelectState): ChampSelectState {
+  const table = parseChampionTable(tableCsv).rows;
+  const slot = (p: { cellId: number; championId: number; championName?: string; championKey?: string; locked?: boolean; position?: string }) => ({
+    cellId: p.cellId,
+    championId: p.championId,
+    name: p.championName,
+    key: p.championKey,
+    locked: p.locked ?? true,
+    position: p.position,
+  });
+  return { ...cs, analysis: analyzeComposition({ table, us: cs.myTeam.map(slot), them: cs.theirPicks.map(slot) }) };
+}
 
 function players(team: TeamSide, champs: [string, string, number][], tiers: string[], live: boolean): GamePlayer[] {
   return champs.map(([key, name, id], i) => ({
@@ -147,7 +164,7 @@ export function mockBridge(kind: string): RaphaelBridge {
         ? gameState(false)
         : kind === 'idle' || kind === 'nokey' || kind === 'expired'
           ? { client: 'disconnected', phase: 'None', hasApiKey: kind !== 'nokey' }
-          : champState;
+          : { ...champState, champSelect: withAnalysis(champState.champSelect!) };
   const s: AppState = { ...base, app: appInfo(kind === 'nokey' ? 'none' : kind === 'expired' ? 'invalid' : 'ok') };
   const ok = async () => ({ ok: true, message: 'Örnek: işlem yapıldı.' });
   return {

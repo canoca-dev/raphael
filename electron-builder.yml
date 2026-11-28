@@ -11,6 +11,7 @@ files:
   - dist/**/*
   - dist-electron/**/*
   - assets/**/*
+  - data/*.csv
   - package.json
   - '!**/*.map'
 asar: true

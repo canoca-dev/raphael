@@ -3,6 +3,7 @@
 Kişisel League of Legends yardımcısı (Windows). Porofessor benzeri:
 
 - **Şampiyon seçimi:** Kendi rankın, seçtiğin şampiyondaki ustalığın, son maçların; grubundaki arkadaşların bilgisi; iki takımın seçimleri ve yasaklar.
+- **Kompozisyon analizi (seçim ekranı):** Her seçim ve yasaklamadan sonra 1 saniye içinde iki takımın profilini (başlatma, ayırma, koruma, yıpratma, kitle kontrolü, alan etkisi, ön saf, menzil, hasar türü), takımının eksiklerini ve rakibin tehditlerini yazar; rakiplerin rolünü tahmin eder. Yalnız şampiyonlara bakar, oyuncu verisi kullanmaz; yalnız Sihirdar Vadisi'nde çalışır. Uyarılar [şampiyon tablosundan](data/README.md) ve elle yazılmış kurallardan gelir, her birinin yanında neye dayandığı yazar.
 - **Yükleme ekranı:** 10 oyuncunun hepsi için rank, sezon kazanma oranı, son maçlar, o şampiyondaki ustalık ve kısa etiketler ("Main", "Son 3 maçını kaybetti", "Bu şampiyonu hiç oynamamış" gibi).
 - **Oyun içi:** Ana pencerede iki takımın tablosu; oyunun üstünde duran küçük pencerede süre, skor, eşya altını farkı, ejderha/baron sayacı, rakiplerin rankı ve ölüm sayaçları.
 
@@ -94,6 +95,8 @@ npm run dist          # Windows kurulum dosyası (Windows'ta), çıktı: release
 | --- | --- |
 | `src/main/engine.ts` | Uygulamanın beyni: client, oyun ve Riot API'yi okur, arayüze gidecek durumu üretir |
 | `src/main/champselect.ts` | Seçim ekranı ve anonimlik kuralı |
+| `src/shared/composition.ts`, `champtable.ts` | Kompozisyon analizi: kurallar, rol tahmini, tablo okuyucu |
+| `data/champions.csv` | Şampiyon sınıf ve özellik tablosu ([açıklaması](data/README.md)) |
 | `src/main/game.ts`, `live.ts` | Yükleme ekranı ve oyun içi veriler |
 | `src/main/riot.ts`, `stats.ts` | Riot API istemcisi, hız sınırı, istatistik ve etiketler |
 | `src/main/main.ts` | Electron pencereleri, sistem tepsisi, kısayollar, anahtar ve güncelleme |
@@ -105,6 +108,8 @@ npm run dist          # Windows kurulum dosyası (Windows'ta), çıktı: release
 - Seçim ekranı alan adları (`nameVisibilityType` gibi) gerçek client'ta doğrulanmadı; sahte client ile test edildi. Belirsiz durumda uygulama gizli kabul eder.
 - Ejderha (5:00, sonra 5 dk), Baron (20:00, sonra 6 dk) ve Kadim Ejderha (6 dk) zamanları 2026 sezonuna göre; değişirse `src/main/live.ts` içindeki `OBJECTIVE_RULES`.
 - Başkalarının son 5 maçına, senin son 10 maçına bakılır (API sınırı yüzünden).
+- Kompozisyon uyarıları ve şampiyon tablosu elle yazılmış bir ilk taslak; maç verisiyle henüz sınanmadı (Aşama 3b). Rakibin rolü tablodaki rol sırasından tahmin edilir.
+- Seçim ekranında client 500 ms'de bir okunur (kuyruk ve grup bilgisi 5 saniyede bir).
 - Kurulum dosyası imzalı değil; Windows ilk kurulumda uyarı gösterir. Güncellemeler uyarısız iner.
 
 ---

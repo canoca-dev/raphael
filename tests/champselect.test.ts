@@ -42,7 +42,7 @@ describe('seçim ekranı anonimlik kuralı', () => {
     expect(JSON.stringify(state)).not.toContain('Yabanci');
     expect(JSON.stringify(state)).not.toContain('rakip');
     expect(JSON.stringify(state)).not.toContain('Rakip');
-    expect(state.theirPicks).toEqual([{ cellId: 5, championId: 86, championKey: 'Garen', championName: 'Garen' }]);
+    expect(state.theirPicks).toEqual([{ cellId: 5, championId: 86, championKey: 'Garen', championName: 'Garen', locked: true }]);
     expect(state.bans.map((b) => b.championName)).toEqual(['Aatrox']);
   });
 
@@ -56,6 +56,29 @@ describe('seçim ekranı anonimlik kuralı', () => {
     expect(revealed.map((r) => r.puuid).sort()).toEqual(['duo', 'me', 'yabanci']);
     expect(state.anonymous).toBe(false);
     expect(state.myTeam.find((p) => p.cellId === 0)).toMatchObject({ revealed: false, championName: 'Wukong', position: 'top' });
+  });
+
+  it('kilitlenen seçim ile üzerinde durulan şampiyon ayrılır', () => {
+    const s: LcuChampSelectSession = {
+      localPlayerCellId: 1,
+      myTeam: [
+        { cellId: 0, championId: 266, puuid: '' }, // kilitledi
+        { cellId: 1, championId: 64, puuid: 'me' }, // sırası geldi, üzerinde duruyor
+        { cellId: 2, championId: 0, championPickIntent: 103, puuid: '' }, // ön bildirim
+        { cellId: 3, championId: 0, puuid: '' },
+      ],
+      theirTeam: [{ cellId: 5, championId: 86, puuid: '' }, { cellId: 6, championId: 0, puuid: '' }],
+      actions: [
+        [{ actorCellId: 0, championId: 266, type: 'pick', completed: true }, { actorCellId: 5, championId: 86, type: 'pick', completed: true }],
+        [{ actorCellId: 1, championId: 64, type: 'pick', completed: false }],
+      ],
+    };
+    const { state } = buildChampSelect(s, { queueId: 420, partyPuuids: new Set(), ddragon: dd, names: new Map() });
+    expect(state.myTeam.map((p) => [p.championId, p.locked])).toEqual([[266, true], [64, false], [103, false], [0, false]]);
+    expect(state.theirPicks.map((p) => p.locked)).toEqual([true, false]);
+    // Eylem listesi olmayan oturumda seçilmiş şampiyon kilitli sayılır, ön bildirim sayılmaz.
+    const noActions = buildChampSelect({ ...s, actions: undefined }, { queueId: 420, partyPuuids: new Set(), ddragon: dd, names: new Map() });
+    expect(noActions.state.myTeam.map((p) => p.locked)).toEqual([true, true, false, false]);
   });
 
   it('ismi oturumda olmayan açık oyuncu için bilinen ad kullanılır', () => {
