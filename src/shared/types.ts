@@ -1,5 +1,7 @@
 // Ana süreç (Electron main) ile arayüz arasında paylaşılan tipler.
 
+import type { ScannerSettings, ScannerStatus } from './scanner';
+
 export type TeamSide = 'ORDER' | 'CHAOS'; // ORDER = mavi taraf (100), CHAOS = kırmızı taraf (200)
 
 export interface RankInfo {
@@ -140,6 +142,8 @@ export interface AppInfo {
   openAtLogin: boolean;
   showOnChampSelect: boolean;
   update?: { state: 'downloading' | 'ready'; version: string };
+  /** Dünya maçları tarayıcısı: ayarlar ve arka plan işleminden gelen son durum. */
+  scanner?: { settings: ScannerSettings; status?: ScannerStatus };
 }
 
 export interface AppState {
@@ -179,4 +183,6 @@ export interface RaphaelBridge {
   toggleOverlayMove(): Promise<void>;
   installUpdate(): Promise<void>;
   openLog(): Promise<void>;
+  setScanner(patch: Partial<ScannerSettings>): Promise<ActionResult>;
+  openScannerFolder(): Promise<void>;
 }
