@@ -156,6 +156,37 @@ const appInfo = (key: AppInfo['key']['status']): AppInfo => ({
   showOnChampSelect: true,
   autoInstallUpdates: true,
   update: mockUpdate(),
+  // Örnek sayılar; gerçek değerler tarayıcı çalışınca gelir.
+  scanner: {
+    settings: { enabled: true, routes: ['europe', 'asia', 'americas', 'sea'], pauseInGame: true, diskLimitGb: 10 },
+    status: {
+      state: 'running',
+      message: 'Client açık: Avrupa (Türkiye dahil) kotasının yarısı senin isteklerine ayrıldı.',
+      routes: (['europe', 'asia', 'americas', 'sea'] as const).map((id, i) => ({
+        id,
+        enabled: true,
+        state: 'running',
+        share: id === 'europe' ? 0.5 : 0.9,
+        today: 1000 * (i + 1),
+        total: 5000 * (i + 1),
+        queue: 120,
+        players: 40000 * (i + 1),
+        crawled: 4 - (i % 2),
+        platforms: 4,
+        limitedToday: 0,
+      })),
+      totalMatches: 50000,
+      todayMatches: 10000,
+      todayRequests: 11200,
+      todayWireBytes: 230 * 1024 ** 2,
+      dbBytes: 1.3 * 1024 ** 3,
+      diskLimitBytes: 10 * 1024 ** 3,
+      patches: [{ patch: '16.3', matches: 42000 }, { patch: '16.2', matches: 8000 }],
+      summarizedPatches: [],
+      quota: { verdict: 'unknown', samples: 3 },
+      updatedAt: Date.now(),
+    },
+  },
 });
 
 /** Güncelleme bölümünü önizlemek için: &update=unsupported | latest | downloading | ready | error */
@@ -203,5 +234,7 @@ export function mockBridge(kind: string): RaphaelBridge {
     installUpdate: async () => undefined,
     openReleases: async () => undefined,
     openLog: async () => undefined,
+    setScanner: async () => ({ ok: true }),
+    openScannerFolder: async () => undefined,
   };
 }

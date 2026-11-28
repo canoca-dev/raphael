@@ -25,6 +25,8 @@ const bridge: RaphaelBridge = {
   installUpdate: () => ipcRenderer.invoke('update:install'),
   openReleases: () => ipcRenderer.invoke('releases:open'),
   openLog: () => ipcRenderer.invoke('log:open'),
+  setScanner: (patch) => ipcRenderer.invoke('scanner:set', patch),
+  openScannerFolder: () => ipcRenderer.invoke('scanner:folder'),
 };
 
 contextBridge.exposeInMainWorld('raphael', bridge);

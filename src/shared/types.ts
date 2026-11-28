@@ -162,6 +162,8 @@ export interface AppInfo {
   showOnChampSelect: boolean;
   update: UpdateInfo;
   autoInstallUpdates: boolean; // indirilen güncelleme oyun ve seçim dışındayken kendiliğinden kurulsun mu
+  /** Dünya maçları tarayıcısı: ayarlar ve arka plan işleminden gelen son durum. */
+  scanner?: { settings: import('./scanner').ScannerSettings; status?: import('./scanner').ScannerStatus };
 }
 
 export interface AppState {
@@ -206,4 +208,6 @@ export interface RaphaelBridge {
   /** Sürümler sayfasını (GitHub Releases) tarayıcıda açar. */
   openReleases(): Promise<void>;
   openLog(): Promise<void>;
+  setScanner(patch: Partial<import('./scanner').ScannerSettings>): Promise<ActionResult>;
+  openScannerFolder(): Promise<void>;
 }

@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { acceleratorFromEvent, DEFAULT_OVERLAY_HOTKEY, formatHotkey, hotkeyProblem, MOVE_HOTKEY } from '../../shared/hotkey';
 import { PERSONAL_KEY_DESCRIPTION, RIOT_LEGAL } from '../../shared/riot';
 import type { ActionResult, AppInfo, AppState, KeyStatus, RaphaelBridge, UpdateInfo } from '../../shared/types';
+import { ScannerSection } from './ScannerSettings';
 
 const KEY_STATUS: Record<KeyStatus, { text: string; cls: string }> = {
   none: { text: 'Anahtar yok', cls: 'bad' },
@@ -24,6 +25,7 @@ export function Settings({ state, bridge, onClose }: { state: AppState; bridge: 
       <KeySection info={info} bridge={bridge} />
       <HotkeySection info={info} state={state} bridge={bridge} />
       <StartupSection info={info} bridge={bridge} />
+      <ScannerSection info={info} bridge={bridge} />
       <UpdateSection info={info} bridge={bridge} />
       <AboutSection info={info} bridge={bridge} />
     </div>

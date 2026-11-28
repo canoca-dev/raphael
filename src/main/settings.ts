@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { ScannerSettings } from '../shared/scanner';
 
 // Kullanıcı ayarları: %APPDATA%\raphael\settings.json
 // Riot API anahtarı Windows'un kullanıcıya özel şifrelemesiyle (DPAPI, Electron safeStorage)
@@ -29,6 +30,7 @@ export interface SettingsData {
   autoInstallUpdates?: boolean; // indirilen güncelleme uygun anda kendiliğinden kurulsun (varsayılan açık)
   lastRunVersion?: string; // güncellendiğini fark edip haber vermek için
   updateAttempt?: { version: string; at: number }; // son kendiliğinden kurma denemesi
+  scanner?: Partial<ScannerSettings>; // dünya maçları tarayıcısı
 }
 
 /** Electron safeStorage sarmalayıcısı; testlerde sahtesi kullanılır. */
