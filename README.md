@@ -121,7 +121,7 @@ npm run dist          # Windows kurulum dosyası (Windows'ta), çıktı: release
 - Seçim ekranı alan adları (`nameVisibilityType` gibi) gerçek client'ta doğrulanmadı; sahte client ile test edildi. Belirsiz durumda uygulama gizli kabul eder.
 - Ejderha (5:00, sonra 5 dk), Baron (20:00, sonra 6 dk) ve Kadim Ejderha (6 dk) zamanları 2026 sezonuna göre; değişirse `src/main/live.ts` içindeki `OBJECTIVE_RULES`.
 - Başkalarının son 5 maçına, senin son 10 maçına bakılır (API sınırı yüzünden).
-- Kompozisyon uyarıları ve şampiyon tablosu elle yazılmış bir ilk taslak; maç verisiyle henüz sınanmadı (Aşama 3b). Rakibin rolü tablodaki rol sırasından tahmin edilir.
+- Şampiyon tablosunda sınıf, kitle kontrolü, ön saf ve hasar türü Riot'un verisinden geliyor; başlatma, ayırma, koruma, yıpratma ve alan etkisi elle verilmiş puanlar. Kompozisyon kuralları maç verisiyle henüz sınanmadı (Aşama 3b). Rakibin rolü tablodaki rol sırasından tahmin edilir.
 - Seçim ekranında client 500 ms'de bir okunur (kuyruk ve grup bilgisi 5 saniyede bir).
 - Kurulum dosyası imzalı değil; Windows ilk kurulumda uyarı gösterir. Güncellemeler uyarısız iner.
 - Dünya tarayıcısı gerçek Riot API'sine karşı henüz çalıştırılmadı; sahte, kotayı katı uygulayan bir sunucuyla ve sanal saatle test edildi. `challenges` alan adları Riot'un belgesinden alındı, gerçek maçta doğrulanacak (`RAPHAEL_DEBUG=1` ilk indirilen maçı `debug\world-match.json` olarak yazar).

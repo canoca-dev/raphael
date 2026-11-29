@@ -32,8 +32,8 @@ export function CompositionPanel({ analysis }: { analysis: CompositionAnalysis }
         <Profile us={us} them={them} />
       </div>
       <p className="muted small comp-foot">
-        Uyarılar elle yazılmış kurallardan ve şampiyon sınıf tablosundan geliyor; henüz maç verisiyle sınanmadı ve kazanma oranı
-        göstermez. Soluk yazılanlar kilitlenmemiş seçime göre.
+        Uyarılar elle yazılmış kurallardan ve şampiyon tablosundan geliyor (sınıf, kitle kontrolü ve ön saf Riot'un puanları);
+        henüz maç verisiyle sınanmadı ve kazanma oranı göstermez. Soluk yazılanlar kilitlenmemiş seçime göre.
       </p>
     </section>
   );

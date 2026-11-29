@@ -1,6 +1,6 @@
 // Şampiyon sınıf ve özellik tablosu (data/champions.csv).
-// Tablo elle yazılmış bir ilk taslaktır: sınıflar Riot'un alt sınıf sistemine göre,
-// 0-3 puanlar ise bizim tahminimiz. Aşama 3b'de kurallar maç verisiyle sınanacak.
+// Sınıf, kitle kontrolü, ön saf ve hasar türü Riot'un verisinden (kaynaklar data/README.md'de);
+// diğer 0-3 puanlar bizim tahminimiz. Aşama 3b'de kurallar maç verisiyle sınanacak.
 // Bu dosya hem ana süreçte hem arayüzde (önizleme) kullanıldığı için Node'a bağımlı değildir.
 
 export const CLASSES = [
