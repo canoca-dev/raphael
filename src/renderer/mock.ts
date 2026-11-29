@@ -152,6 +152,8 @@ const appInfo = (key: AppInfo['key']['status']): AppInfo => ({
   key: { status: key, masked: key === 'none' ? undefined : 'RGAPI-1234…ef01', source: 'settings', savedAt: Date.now() - 3600_000 },
   hotkey: 'Control+Z',
   hotkeyActive: false,
+  // ?window=fullscreen ile Tam ekran uyarısı denenebilir.
+  gameWindowMode: (new URLSearchParams(location.search).get('window') as AppInfo['gameWindowMode'] | null) ?? 'borderless',
   openAtLogin: true,
   showOnChampSelect: true,
   autoInstallUpdates: true,

@@ -54,7 +54,8 @@ Source code: https://github.com/canoca-dev/raphael
 - LoL client'ı açıkken uygulama kendiliğinden bağlanır (sol üstte yeşil nokta).
 - **Ctrl + Z:** oyun içi pencereyi aç/kapat. Kısayol yalnızca oyun sırasında etkindir; oyun dışında Ctrl + Z diğer programlarda geri alma olarak çalışmaya devam eder. **Ayarlar**'dan değiştirilebilir.
 - **Ctrl + Shift + F11:** oyun içi pencereyi taşıma modu (ya da **Ayarlar** > **Pencerenin yerini değiştir**). Sürükle, bitince tekrar bas; konum saklanır.
-- Oyun içi pencerenin oyunun üstünde görünmesi için oyun ayarlarında Görüntü > Pencere modu = **Kenarlıksız** seçilmeli. Tam ekranda görünmez.
+- Oyun içi pencerenin oyunun üstünde görünmesi için oyun ayarlarında Görüntü > Pencere modu = **Kenarlıksız** seçilmeli. Tam ekranda görünmez: Windows tam ekran (exclusive fullscreen) bir oyunun üstüne başka pencere çizdirmez. Raphael oyunun ayar dosyasından (`Config\game.cfg`, yalnız okur) modu öğrenir; Tam ekransa ana pencerede ve Ayarlar'da uyarır, oyunda Ctrl + Z'ye basınca bir kez bildirim gösterir.
+- Porofessor gibi Overwolf uygulamaları Tam ekranda da görünür, çünkü pencerelerini oyuna enjekte olup oyunun kendi görüntüsüne çizerler. Raphael oyuna dokunmaz (Vanguard ve Riot kuralları), bu yüzden Kenarlıksız mod gerekir.
 
 ## Dünya maçları
 
@@ -80,7 +81,7 @@ Raphael arka planda, arayüzden ayrı bir işlemde, dört bölgedeki (Avrupa, Ko
 
 - **Ayarlar** > **Günlüğü aç** `%APPDATA%\raphael\raphael.log` dosyasını açar. Bir şey çalışmazsa önce buna bak.
 - Üstte "Riot API anahtarının süresi dolmuş" yazıyorsa: **Riot sitesini aç** > **Regenerate API Key** > kopyala, Raphael'e dön.
-- Oyun içi pencere Ctrl + Z ile açılmıyorsa: oyun **Kenarlıksız** modda mı? Başka bir program aynı kısayolu kullanıyorsa Raphael üstte uyarır; **Ayarlar**'dan başka bir tuş seç.
+- Oyun içi pencere Ctrl + Z ile açılmıyorsa ya da oyunu küçültünce görünüyorsa: oyun **Kenarlıksız** modda mı? **Ayarlar** > kısayol bölümü Raphael'in okuduğu pencere modunu yazar. Başka bir program aynı kısayolu kullanıyorsa Raphael üstte uyarır; **Ayarlar**'dan başka bir tuş seç.
 - Client bulunamıyorsa: LoL standart dışı bir klasördeyse Raphael bir kez PowerShell ile bulur ve klasörü hatırlar; bulamazsa client'ı yeniden başlat.
 - Yeni özellikleri göremiyorsan: Raphael'i `git clone` ve `npm start` ile kaynak koddan çalıştırıyorsan o kopya kendiliğinden güncellenmez. [Releases](https://github.com/canoca-dev/raphael/releases/latest) sayfasından kurulum dosyasıyla bir kez kur; anahtarın ve ayarların aynı kalır, bundan sonra yeni sürümler kendiliğinden gelir.
 

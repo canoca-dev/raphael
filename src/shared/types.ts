@@ -130,6 +130,9 @@ export interface GameState {
  */
 export type KeyStatus = 'none' | 'checking' | 'ok' | 'invalid' | 'offline' | 'unknown';
 
+/** Oyun ayarlarındaki pencere modu. Tam ekranda oyun içi pencere oyunun üstünde görünmez. */
+export type GameWindowMode = 'fullscreen' | 'windowed' | 'borderless' | 'unknown';
+
 /**
  * Otomatik güncellemenin durumu (Ayarlar > Güncelleme).
  * unsupported: kaynak koddan (npm start) çalışıyor ya da kapatılmış; idle: henüz denetlenmedi;
@@ -158,6 +161,8 @@ export interface AppInfo {
   hotkey: string; // oyun içi pencereyi aç/kapat (Electron biçimi)
   hotkeyActive: boolean; // şu an kayıtlı mı (yalnız oyun sırasında kaydedilir)
   hotkeyError?: string;
+  /** Oyunun Config klasöründen okunan pencere modu (client kurulum klasörü biliniyorsa). */
+  gameWindowMode: GameWindowMode;
   openAtLogin: boolean;
   showOnChampSelect: boolean;
   update: UpdateInfo;
