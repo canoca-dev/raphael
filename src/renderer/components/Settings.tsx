@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { acceleratorFromEvent, DEFAULT_OVERLAY_HOTKEY, formatHotkey, hotkeyProblem, MOVE_HOTKEY } from '../../shared/hotkey';
 import { PERSONAL_KEY_DESCRIPTION, RIOT_LEGAL } from '../../shared/riot';
-import type { ActionResult, AppInfo, AppState, KeyStatus, RaphaelBridge, UpdateInfo } from '../../shared/types';
+import type { ActionResult, AppInfo, AppState, GameWindowMode, KeyStatus, RaphaelBridge, UpdateInfo } from '../../shared/types';
 import { ScannerSection } from './ScannerSettings';
 
 const KEY_STATUS: Record<KeyStatus, { text: string; cls: string }> = {
@@ -221,14 +221,39 @@ function HotkeySection({ info, state, bridge }: { info: AppInfo; state: AppState
       {info.hotkeyError && <div className="result bad">{info.hotkeyError}</div>}
       <p className="muted small">
         Kısayol yalnızca oyun sırasında çalışır{info.hotkeyActive ? ' (şu an etkin)' : ''}. Oyun dışında {formatHotkey(info.hotkey)} diğer
-        programlarda her zamanki gibi çalışır. Oyun içi pencerenin oyunun üstünde görünmesi için oyun ayarlarında pencere modunu{' '}
-        <b>Kenarlıksız</b> seç.
+        programlarda her zamanki gibi çalışır.
       </p>
+      <WindowModeNote mode={info.gameWindowMode} />
       <div className="row">
         <button onClick={() => void bridge.toggleOverlayMove()}>{state.overlayMoving ? 'Taşımayı bitir' : 'Pencerenin yerini değiştir'}</button>
         <span className="muted small">Ya da {formatHotkey(MOVE_HOTKEY)}. Sürükle, bitince tekrar bas; yeri saklanır.</span>
       </div>
     </section>
+  );
+}
+
+/** Oyunun pencere modu: Tam ekranda oyun içi pencere oyunun üstünde görünmez. */
+function WindowModeNote({ mode }: { mode: GameWindowMode }) {
+  if (mode === 'fullscreen') {
+    return (
+      <div className="result bad">
+        Oyunun pencere modu şu an <b>Tam ekran</b>. Windows bu modda başka pencereyi oyunun üstüne çizmez, oyun içi pencere oyunun
+        arkasında kalır. Oyunda Esc ile ayarlara gir, görüntü ayarlarında <b>Pencere modu</b>'nu <b>Kenarlıksız</b> yap (aynı çözünürlükte
+        görüntü değişmez).
+      </div>
+    );
+  }
+  if (mode === 'borderless' || mode === 'windowed') {
+    return (
+      <p className="muted small">
+        Oyunun pencere modu: <b>{mode === 'borderless' ? 'Kenarlıksız' : 'Pencereli'}</b> (oyun içi pencere için doğru mod).
+      </p>
+    );
+  }
+  return (
+    <p className="muted small">
+      Oyun içi pencerenin oyunun üstünde görünmesi için oyun ayarlarında pencere modunu <b>Kenarlıksız</b> seç (Tam ekranda görünmez).
+    </p>
   );
 }
 

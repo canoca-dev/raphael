@@ -99,6 +99,11 @@ const lcuPort = await listen(lcu);
 const lolDir = path.join(tmp, 'lol');
 fs.mkdirSync(lolDir);
 fs.writeFileSync(path.join(lolDir, 'lockfile'), `LeagueClient:1234:${lcuPort}:${TOKEN}:https`);
+// Oyunun ayar dosyası: önce Tam ekran (WindowMode=0), seçimden önce Kenarlıksız'a (2) geçilir.
+fs.mkdirSync(path.join(lolDir, 'Config'));
+const writeGameCfg = (mode) =>
+  fs.writeFileSync(path.join(lolDir, 'Config', 'game.cfg'), `[General]\r\nWindowMode=${mode}\r\nHeight=1080\r\nWidth=1920\r\n[Sound]\r\nMasterVolume=0.5\r\n`);
+writeGameCfg(0);
 
 // ---- Sahte oyun (Live Client Data) ----
 const liveData = () => ({
@@ -347,6 +352,11 @@ try {
   check(true, 'Client bulundu (lockfile ile)');
   const hotkeyRegistered = () => app.evaluate(({ globalShortcut }) => globalShortcut.isRegistered('Control+Z'));
   check(!(await hotkeyRegistered()), 'Oyun dışında Ctrl+Z kaydedilmedi (diğer programlarda geri alma çalışır)');
+  const fullscreenBanner = main.locator('.banner', { hasText: 'Tam ekran' });
+  await fullscreenBanner.waitFor({ timeout: 10_000 }).catch(() => undefined);
+  check(await fullscreenBanner.isVisible(), 'Oyun Tam ekran modundayken ana pencerede Kenarlıksız uyarısı var');
+  await main.screenshot({ path: path.join(outDir, '1z-tam-ekran-uyarisi.png') });
+  writeGameCfg(2); // kullanıcı oyunda Kenarlıksız'a geçti
 
   // 2) Dereceli seçim ekranı
   world.phase = 'ChampSelect';
@@ -416,6 +426,8 @@ try {
   const homeDuringCs = scanCalls.filter((c) => c.t > champSelectAt + 3000 && (c.host === 'europe' || c.host === 'tr1'));
   check(homeDuringCs.length === 0, `Seçim ekranında tarayıcı kendi bölgene (Avrupa/TR) istek atmadı (${homeDuringCs.length})`);
 
+  check((await main.locator('.banner', { hasText: 'Tam ekran' }).count()) === 0, 'Kenarlıksız\'a geçilince uyarı kalktı (ekran değişince yeniden okundu)');
+
   // 3) Yükleme ekranı (oyun API'si henüz kapalı)
   world.phase = 'InProgress';
   const gameAt = Date.now();
@@ -449,6 +461,8 @@ try {
   check(await hotkeyRegistered(), 'Oyun sırasında Ctrl+Z oyun içi pencere için kaydedildi');
   const overlayVisible = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some((w) => !w.isFocusable() && w.isVisible()));
   check(overlayVisible, 'Oyun içi pencere oyun başlayınca açıldı');
+  const overlayOnTop = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => !w.isFocusable())?.isAlwaysOnTop());
+  check(overlayOnTop === true, 'Oyun içi pencere her zaman üstte');
   const overlay = app.windows().find((w) => w.url().includes('overlay=1'));
   if (overlay) {
     await overlay.getByText('Rakipler').waitFor({ timeout: 10_000 });

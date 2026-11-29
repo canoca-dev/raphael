@@ -19,7 +19,7 @@ import path from 'node:path';
 import { DEFAULT_OVERLAY_HOTKEY, hotkeyProblem, MOVE_HOTKEY, normalizeHotkey } from '../shared/hotkey';
 import { RIOT_PORTAL_URL } from '../shared/riot';
 import { isRouteId, normalizeScannerSettings, type ScannerSettings } from '../shared/scanner';
-import type { ActionResult, AppInfo, AppOptions, AppState, KeyStatus, UpdateInfo } from '../shared/types';
+import type { ActionResult, AppInfo, AppOptions, AppState, GameWindowMode, KeyStatus, UpdateInfo } from '../shared/types';
 import { loadChampionTable } from './champdata';
 import { DDragon } from './ddragon';
 import { Engine } from './engine';
@@ -32,9 +32,12 @@ import { RiotApi, type RiotError } from './riot';
 import { ScannerHost } from './scanner/host';
 import { maskKey, SettingsStore } from './settings';
 import { RELEASES_URL, UpdateManager } from './updater';
+import { readGameWindowMode, WINDOW_MODE_NAMES } from './windowmode';
 
 const APP_ID = 'com.canoca.raphael';
 const OVERLAY_SIZE = { width: 340, height: 470 };
+// Oyun içi pencere açıkken en üste yeniden alınma aralığı (bkz. raiseOverlay).
+const OVERLAY_RAISE_MS = 2000;
 const KEY_CHECK_INTERVAL_MS = 30 * 60_000;
 // Windows açılışında --hidden ile başlatılır: pencere açılmaz, sistem tepsisinde bekler.
 // Arka plandayken kendiliğinden kurulan güncellemeden sonra da yine gizli açılır (bkz. HIDDEN_MARKER).
@@ -59,6 +62,12 @@ let quitting = false;
 let overlayEnabled = true;
 let overlayMoving = false;
 let wasInGame = false;
+let overlayRaiseTimer: ReturnType<typeof setInterval> | undefined;
+// Oyunun pencere modu: Tam ekranda oyun içi pencere oyunun arkasında kalır (bkz. windowmode.ts).
+let lolInstallDir: string | undefined;
+let gameWindowMode: GameWindowMode = 'unknown';
+let windowModeReading = false;
+let fullscreenNotified = false; // bu oyunda Tam ekran bildirimi gösterildi mi
 let lastPhase = 'None';
 let lastClient: AppState['client'] = 'disconnected';
 
@@ -244,6 +253,7 @@ function appInfo(): AppInfo {
     hotkey,
     hotkeyActive,
     hotkeyError,
+    gameWindowMode,
     openAtLogin: settings.get('openAtLogin') ?? true,
     showOnChampSelect: settings.get('showOnChampSelect') ?? true,
     autoInstallUpdates: settings.get('autoInstallUpdates') ?? true,
@@ -273,6 +283,8 @@ function onTransitions(state: AppState) {
   // Client açıldı: oynamaya başlamadan anahtarı kontrol et, süresi dolduysa hemen haber ver.
   if (state.client === 'connected' && lastClient !== 'connected') void checkActiveKey();
   if (state.phase === 'ChampSelect' && lastPhase !== 'ChampSelect') revealMainWindow();
+  // Pencere modu oyun ayarlarından değişebilir; client açılınca ve her ekran değişiminde yeniden okunur.
+  if (state.client === 'connected' && (lastClient !== 'connected' || state.phase !== lastPhase)) void refreshWindowMode();
   lastClient = state.client;
   lastPhase = state.phase;
 }
@@ -280,13 +292,62 @@ function onTransitions(state: AppState) {
 function updateOverlay(state: AppState) {
   if (!overlayWindow || overlayWindow.isDestroyed()) return;
   const shouldShow = overlayMoving || (overlayEnabled && state.game?.stage === 'live');
-  if (shouldShow && !overlayWindow.isVisible()) overlayWindow.showInactive();
+  if (shouldShow && !overlayWindow.isVisible()) {
+    overlayWindow.showInactive();
+    raiseOverlay();
+  }
   if (!shouldShow && overlayWindow.isVisible()) overlayWindow.hide();
+  if (shouldShow && !overlayRaiseTimer) overlayRaiseTimer = setInterval(raiseOverlay, OVERLAY_RAISE_MS);
+  if (!shouldShow && overlayRaiseTimer) {
+    clearInterval(overlayRaiseTimer);
+    overlayRaiseTimer = undefined;
+  }
+}
+
+/**
+ * Oyun içi pencereyi odağı almadan "her zaman üstte" pencerelerin de en üstüne koyar.
+ * Oyun penceresinin kendisi de her zaman üstte olabilir; o zaman Windows sırayı en son öne
+ * gelen pencereye göre dizer ve gizliyken oluşturulmuş bu pencere oyunun arkasında kalır.
+ * Bu yüzden her açılışta ve açıkken birkaç saniyede bir yeniden en üste alınır.
+ * Tam ekran (exclusive fullscreen) oyunda bu da yetmez; orada Windows hiçbir pencereyi oyunun
+ * üstüne çizmez, oyunun Kenarlıksız modda olması gerekir (bkz. windowmode.ts).
+ */
+function raiseOverlay() {
+  if (!overlayWindow || overlayWindow.isDestroyed() || !overlayWindow.isVisible()) return;
+  overlayWindow.setAlwaysOnTop(true, 'screen-saver');
+  overlayWindow.moveTop();
 }
 
 function toggleOverlay() {
   overlayEnabled = !overlayEnabled;
   updateOverlay(engine.state);
+  // Tam ekranda pencere görünmez; kullanıcı kısayola bastığında nedenini bir kez söyle.
+  void refreshWindowMode().then(() => {
+    if (gameWindowMode !== 'fullscreen' || fullscreenNotified) return;
+    fullscreenNotified = true;
+    notify(
+      'Oyun içi pencere oyunun arkasında kalıyor',
+      'Oyun Tam ekran modunda; Windows bu modda başka pencereyi oyunun üstüne çizmiyor. Oyunda Esc ile ayarlara girip görüntü ayarlarında Pencere modunu Kenarlıksız yap.',
+      () => showMain(),
+    );
+  });
+}
+
+/** Oyunun pencere modunu kurulum klasöründeki ayar dosyasından okur (yalnız okur). */
+async function refreshWindowMode() {
+  const dir = lolInstallDir ?? settings.get('lolDir') ?? envConfig.lolPath;
+  if (!dir || windowModeReading) return;
+  windowModeReading = true;
+  try {
+    const mode = await readGameWindowMode(dir);
+    if (mode !== gameWindowMode) {
+      log('info', `Oyunun pencere modu: ${WINDOW_MODE_NAMES[mode]}${mode === 'fullscreen' ? ' (oyun içi pencere oyunun üstünde görünmez)' : ''}`);
+      gameWindowMode = mode;
+      pushApp();
+    }
+  } finally {
+    windowModeReading = false;
+  }
 }
 
 // ---- Oyun içi pencere kısayolu ----
@@ -434,6 +495,7 @@ function createWindows() {
 
   // Oyun içi pencere: her zaman üstte, tıklamalar oyuna geçer.
   // Tam ekran modda oyunun üstünde görünmez; oyunu "Kenarlıksız" modda açmak gerekir.
+  // Raphael oyunun Config klasöründen modu okuyup Tam ekransa uyarır (refreshWindowMode).
   overlayWindow = new BrowserWindow({
     ...loadOverlayBounds(),
     frame: false,
@@ -706,7 +768,10 @@ async function loop() {
   try {
     await engine.poll();
     const inGame = engine.inGame;
-    if (inGame && !wasInGame) overlayEnabled = true; // her oyunda oyun içi pencere yeniden açık başlar
+    if (inGame && !wasInGame) {
+      overlayEnabled = true; // her oyunda oyun içi pencere yeniden açık başlar
+      fullscreenNotified = false;
+    }
     wasInGame = inGame;
     syncOverlayHotkey();
     updates?.tick();
@@ -799,6 +864,7 @@ if (!app.requestSingleInstanceLock()) {
       champions: loadChampionTable(),
       findLcu: async (allowProcessQuery) => {
         const creds = await locator.find(allowProcessQuery);
+        if (creds?.installDir) lolInstallDir = creds.installDir;
         if (creds?.installDir && creds.installDir !== settings.get('lolDir') && creds.installDir !== envConfig.lolPath) {
           settings.set({ lolDir: creds.installDir });
         }

@@ -80,6 +80,16 @@ export function Banners({ state, bridge, onOpenSettings, inSettings }: { state: 
       </div>,
     );
   }
+  if (info?.gameWindowMode === 'fullscreen' && !inSettings) {
+    items.push(
+      <div key="fullscreen" className="banner warn">
+        <span>
+          Oyun <b>Tam ekran</b> modunda: Windows bu modda başka pencereyi oyunun üstüne çizmediği için oyun içi pencere oyunun arkasında
+          kalır. Oyunda Esc ile ayarlara gir, görüntü ayarlarında <b>Pencere modu</b>'nu <b>Kenarlıksız</b> yap.
+        </span>
+      </div>,
+    );
+  }
   if (info?.hotkeyError && !inSettings) {
     items.push(
       <div key="hotkey" className="banner warn">
