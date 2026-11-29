@@ -27,6 +27,9 @@ export interface SettingsData {
   showOnChampSelect?: boolean;
   lolDir?: string; // client'ın bulunduğu son kurulum klasörü
   trayHintShown?: boolean;
+  autoInstallUpdates?: boolean; // indirilen güncelleme uygun anda kendiliğinden kurulsun (varsayılan açık)
+  lastRunVersion?: string; // güncellendiğini fark edip haber vermek için
+  updateAttempt?: { version: string; at: number }; // son kendiliğinden kurma denemesi
   scanner?: Partial<ScannerSettings>; // dünya maçları tarayıcısı
 }
 

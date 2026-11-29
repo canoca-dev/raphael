@@ -321,6 +321,9 @@ try {
   if (saved.apiKey?.encrypted) check(!JSON.stringify(saved).includes(KEY), 'Anahtar ayar dosyasında şifreli');
   else console.log('     (bu ortamda şifreleme yok; Windows\'ta DPAPI ile şifrelenir)');
   check((await main.locator('main').innerText()).includes('Ctrl + Z'), 'Varsayılan oyun içi pencere kısayolu Ctrl + Z');
+  const updateText = await main.locator('#guncelleme').innerText();
+  check(updateText.includes('Otomatik güncelleme yok') && updateText.includes('npm start'), 'Kaynak koddan çalışırken güncelleme bölümü kurulum dosyasını anlatıyor');
+  check(await main.getByRole('button', { name: 'Güncellemeleri denetle' }).isDisabled(), 'Kaynak koddan çalışırken "Güncellemeleri denetle" kapalı');
   await main.screenshot({ path: path.join(outDir, '0-ayarlar.png') });
 
   // 0b) Dünya maçları tarayıcısı: anahtar girilince ayrı arka plan işleminde başlar

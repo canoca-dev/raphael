@@ -19,7 +19,7 @@ import path from 'node:path';
 import { DEFAULT_OVERLAY_HOTKEY, hotkeyProblem, MOVE_HOTKEY, normalizeHotkey } from '../shared/hotkey';
 import { RIOT_PORTAL_URL } from '../shared/riot';
 import { isRouteId, normalizeScannerSettings, type ScannerSettings } from '../shared/scanner';
-import type { ActionResult, AppInfo, AppOptions, AppState, KeyStatus } from '../shared/types';
+import type { ActionResult, AppInfo, AppOptions, AppState, KeyStatus, UpdateInfo } from '../shared/types';
 import { loadChampionTable } from './champdata';
 import { DDragon } from './ddragon';
 import { Engine } from './engine';
@@ -31,13 +31,17 @@ import { MatchStore } from './matchstore';
 import { RiotApi, type RiotError } from './riot';
 import { ScannerHost } from './scanner/host';
 import { maskKey, SettingsStore } from './settings';
+import { RELEASES_URL, UpdateManager } from './updater';
 
 const APP_ID = 'com.canoca.raphael';
 const OVERLAY_SIZE = { width: 340, height: 470 };
 const KEY_CHECK_INTERVAL_MS = 30 * 60_000;
-const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60_000;
 // Windows açılışında --hidden ile başlatılır: pencere açılmaz, sistem tepsisinde bekler.
-const startHidden = process.argv.includes('--hidden');
+// Arka plandayken kendiliğinden kurulan güncellemeden sonra da yine gizli açılır (bkz. HIDDEN_MARKER).
+let startHidden = process.argv.includes('--hidden');
+const HIDDEN_MARKER = 'start-hidden-after-update';
+// Güncellemeyi kendiliğinden kurmak için uygun client ekranları (sıra, seçim, oyun ve yükleme değil).
+const UPDATE_SAFE_PHASES = new Set(['None', 'Lobby', 'EndOfGame']);
 
 let settings: SettingsStore;
 let envConfig: Config;
@@ -77,8 +81,8 @@ let hotkeyActive = false;
 let hotkeyError: string | undefined;
 let hotkeyRetryAt = 0;
 
-let update: AppInfo['update'];
-let installUpdate: () => void = () => undefined;
+let updates: UpdateManager | undefined;
+let update: UpdateInfo = { state: 'idle' };
 
 // ---- Ayarlar ve anahtar ----
 
@@ -242,6 +246,7 @@ function appInfo(): AppInfo {
     hotkeyError,
     openAtLogin: settings.get('openAtLogin') ?? true,
     showOnChampSelect: settings.get('showOnChampSelect') ?? true,
+    autoInstallUpdates: settings.get('autoInstallUpdates') ?? true,
     update,
     scanner: { settings: scannerSettings(), status: scanner?.status },
   };
@@ -484,7 +489,11 @@ function updateTrayMenu() {
       { label: "Raphael'i aç", click: () => showMain() },
       { label: 'Ayarlar', click: () => showMain(true) },
       { label: overlayMoving ? 'Oyun içi pencereyi taşımayı bitir' : 'Oyun içi pencereyi taşı', click: () => setOverlayMoving(!overlayMoving) },
-      ...(update?.state === 'ready' ? [{ label: `Güncellemeyi kur (${update.version})`, click: () => installUpdate() }] : []),
+      ...(update.state === 'ready'
+        ? [{ label: `Güncellemeyi kur (${update.version})`, click: () => updates?.install() }]
+        : updates
+          ? [{ label: 'Güncellemeleri denetle', enabled: update.state !== 'checking' && update.state !== 'downloading', click: checkUpdatesFromTray }]
+          : []),
       { type: 'separator' as const },
       {
         label: 'Çıkış',
@@ -521,9 +530,10 @@ function applyLoginItem() {
 }
 
 function setOptions(o: AppOptions) {
-  const patch: Partial<{ openAtLogin: boolean; showOnChampSelect: boolean }> = {};
+  const patch: Partial<{ openAtLogin: boolean; showOnChampSelect: boolean; autoInstallUpdates: boolean }> = {};
   if (typeof o?.openAtLogin === 'boolean') patch.openAtLogin = o.openAtLogin;
   if (typeof o?.showOnChampSelect === 'boolean') patch.showOnChampSelect = o.showOnChampSelect;
+  if (typeof o?.autoInstallUpdates === 'boolean') patch.autoInstallUpdates = o.autoInstallUpdates;
   settings.set(patch);
   if ('openAtLogin' in patch) applyLoginItem();
   pushApp();
@@ -585,8 +595,54 @@ function setScanner(patch: unknown): ActionResult {
 
 // ---- Otomatik güncelleme (GitHub Releases) ----
 
+/** Güncellemeyi kendiliğinden kurmak için uygun an: oyunda, sırada, seçimde değil; kullanıcı Raphael'e bakmıyor. */
+function idleForUpdate() {
+  const s = engine.state;
+  if (engine.inGame || s.game) return false;
+  if (s.client === 'connected' && !UPDATE_SAFE_PHASES.has(s.phase)) return false;
+  if (overlayMoving) return false;
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && mainWindow.isFocused()) return false;
+  return true;
+}
+
+function hiddenMarkerPath() {
+  return path.join(app.getPath('userData'), HIDDEN_MARKER);
+}
+
+/** Güncellemeden sonraki ilk açılışta işaret varsa (10 dakikadan eski değilse) pencere açılmaz. */
+function consumeHiddenMarker(): boolean {
+  try {
+    const at = Number(fs.readFileSync(hiddenMarkerPath(), 'utf8'));
+    fs.rmSync(hiddenMarkerPath(), { force: true });
+    return Number.isFinite(at) && Date.now() - at < 10 * 60_000;
+  } catch {
+    return false;
+  }
+}
+
+/** Kurulu sürüm değiştiyse (güncelleme kurulduysa) bir kez haber verir. */
+function noteVersionChange() {
+  const current = app.getVersion();
+  const previous = settings.get('lastRunVersion');
+  if (previous !== current) settings.set({ lastRunVersion: current });
+  if (app.isPackaged && previous && previous !== current) {
+    log('info', `Güncellendi: ${previous} → ${current}`);
+    notify(`Raphael ${current} sürümüne güncellendi`, 'Yenilikleri Ayarlar > Güncelleme bölümünden ya da GitHub sürümler sayfasından görebilirsin.', () => showMain(true));
+  }
+}
+
+/** Tepsiden denetlenince pencere kapalı olabilir: sonucu bildirimle söyler. */
+function checkUpdatesFromTray() {
+  void updates?.check(true).then((r) => {
+    if (r.message) notify(r.ok ? 'Raphael güncelleme' : 'Güncelleme denetlenemedi', r.message, () => showMain(true));
+  });
+}
+
 async function initUpdater() {
-  if (!app.isPackaged || process.env.RAPHAEL_NO_UPDATE === '1') return;
+  if (!app.isPackaged || process.env.RAPHAEL_NO_UPDATE === '1') {
+    update = { state: 'unsupported' };
+    return;
+  }
   try {
     const { autoUpdater } = await import('electron-updater');
     autoUpdater.logger = {
@@ -595,25 +651,38 @@ async function initUpdater() {
       error: (m: unknown) => log('warn', `Güncelleme hatası: ${String(m)}`),
       debug: () => undefined,
     };
-    autoUpdater.autoDownload = true;
-    autoUpdater.autoInstallOnAppQuit = true;
-    autoUpdater.on('update-available', (info) => {
-      update = { state: 'downloading', version: info.version };
-      pushApp();
+    updates = new UpdateManager({
+      updater: autoUpdater,
+      isIdle: idleForUpdate,
+      autoInstall: () => settings.get('autoInstallUpdates') ?? true,
+      beforeInstall: () => {
+        quitting = true;
+        // Pencere gizliyse (Raphael arka plandaysa) yeni sürüm de tepside, pencere açmadan başlasın.
+        if (!mainWindow?.isVisible()) {
+          try {
+            fs.writeFileSync(hiddenMarkerPath(), String(Date.now()));
+          } catch (e) {
+            log('warn', `Güncelleme işareti yazılamadı: ${(e as Error).message}`);
+          }
+        }
+      },
+      installFailed: () => {
+        quitting = false;
+        fs.rmSync(hiddenMarkerPath(), { force: true });
+      },
+      lastAutoAttempt: () => settings.get('updateAttempt'),
+      saveAutoAttempt: (a) => settings.set({ updateAttempt: a }),
+      onChange: (info, stateChanged) => {
+        update = info;
+        if (stateChanged) updateTrayMenu();
+        pushApp();
+      },
+      log,
     });
-    autoUpdater.on('update-downloaded', (info) => {
-      update = { state: 'ready', version: info.version };
-      updateTrayMenu();
-      pushApp();
-    });
-    installUpdate = () => {
-      quitting = true;
-      autoUpdater.quitAndInstall(true, true);
-    };
-    const check = () => void autoUpdater.checkForUpdates().catch((e: Error) => log('warn', `Güncelleme denetlenemedi: ${e.message}`));
-    check();
-    setInterval(check, UPDATE_CHECK_INTERVAL_MS);
+    update = updates.info;
+    updateTrayMenu();
   } catch (e) {
+    update = { state: 'error', error: 'Güncelleyici başlatılamadı; ayrıntı günlükte.' };
     log('warn', `Güncelleyici başlatılamadı: ${(e as Error).message}`);
   }
 }
@@ -639,6 +708,7 @@ async function loop() {
     if (inGame && !wasInGame) overlayEnabled = true; // her oyunda oyun içi pencere yeniden açık başlar
     wasInGame = inGame;
     syncOverlayHotkey();
+    updates?.tick();
     void maybeLoadDdragon();
   } catch (e) {
     log('error', `Döngü: ${(e as Error).stack ?? e}`);
@@ -667,7 +737,16 @@ function registerIpc() {
   ipcMain.handle('options:set', (_e, o: AppOptions) => setOptions(o));
   ipcMain.handle('portal:open', () => shell.openExternal(RIOT_PORTAL_URL));
   ipcMain.handle('overlay:move', () => setOverlayMoving(!overlayMoving));
-  ipcMain.handle('update:install', () => installUpdate());
+  ipcMain.handle('update:check', async (): Promise<ActionResult> => {
+    if (!updates) {
+      return { ok: false, message: app.isPackaged ? 'Otomatik güncelleme kapalı.' : 'Otomatik güncelleme yalnızca kurulum dosyasıyla kurulan Raphael\'de çalışır.' };
+    }
+    return updates.check(true);
+  });
+  ipcMain.handle('update:install', () => {
+    updates?.install();
+  });
+  ipcMain.handle('releases:open', () => shell.openExternal(RELEASES_URL));
   ipcMain.handle('scanner:set', (_e, patch: unknown) => setScanner(patch));
   ipcMain.handle('scanner:folder', () => {
     fs.mkdirSync(scannerDir(), { recursive: true });
@@ -691,6 +770,7 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(async () => {
     if (process.platform === 'win32') app.setAppUserModelId(APP_ID); // Windows bildirimleri için
     initLog(app.getPath('userData'));
+    if (consumeHiddenMarker()) startHidden = true;
     log('info', `Raphael ${app.getVersion()} başladı${startHidden ? ' (arka planda)' : ''}`);
     settings = new SettingsStore(
       path.join(app.getPath('userData'), 'settings.json'),
@@ -701,6 +781,7 @@ if (!app.requestSingleInstanceLock()) {
       },
       (msg) => log('warn', msg),
     );
+    noteVersionChange();
     loadEnvConfig();
     hotkey = normalizeHotkey(settings.get('hotkey') ?? envConfig.hotkey);
     if (hotkeyProblem(hotkey)) {
@@ -728,6 +809,7 @@ if (!app.requestSingleInstanceLock()) {
       debugDir: envConfig.debug ? path.join(app.getPath('userData'), 'debug') : undefined,
     });
     await loadKey();
+    await initUpdater();
     startScanner();
 
     registerIpc();
@@ -738,7 +820,6 @@ if (!app.requestSingleInstanceLock()) {
       log('warn', `Taşıma kısayolu kaydedilemedi: ${MOVE_HOTKEY}`);
     }
     setInterval(() => void checkActiveKey(), KEY_CHECK_INTERVAL_MS);
-    void initUpdater();
     void loop();
   });
 

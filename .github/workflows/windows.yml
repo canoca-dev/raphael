@@ -1,7 +1,9 @@
 # Windows'ta test eder ve kurulum dosyasını (Raphael-Kurulum-<sürüm>.exe) üretir.
-# - Her PR ve main'e her gönderimde: testler, gerçek Windows'ta uçtan uca deneme, kurulum dosyası (Actions'ta indirilebilir).
-# - "v" ile başlayan bir etiket gönderilince (ör. v0.2.0): kurulum dosyası GitHub Releases'a yayınlanır;
-#   kurulu uygulamalar bu sürümü otomatik güncelleme ile alır.
+# - Her PR'da: testler, gerçek Windows'ta uçtan uca deneme, kurulum dosyası (Actions'ta indirilebilir).
+# - main'e her birleştirmede: aynı denemeler geçerse yeni sürüm GitHub Releases'a kendiliğinden yayımlanır.
+#   Sürüm numarası package.json'daki ilk iki sayı + main'deki commit sayısıdır (ör. 0.2.14); hep artar.
+#   Kurulu uygulamalar saatte bir bakar, yeni sürümü indirip uygun anda kurar.
+# - "v" ile başlayan bir etiket gönderilirse (ör. v0.3.0) o numarayla elle sürüm yayımlanır.
 name: Windows
 
 on:
@@ -16,7 +18,8 @@ permissions:
 
 concurrency:
   group: windows-${{ github.ref }}
-  cancel-in-progress: true
+  # main'de yarıda kesilmez: yayım yarım kalmasın. Arada birikenlerden yalnızca en sonuncusu çalışır.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build:
@@ -24,6 +27,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # sürüm numarası için commit sayısı ve önceki sürümün etiketi gerekiyor
 
       - uses: actions/setup-node@v4
         with:
@@ -31,6 +36,23 @@ jobs:
           cache: npm
 
       - run: npm ci
+
+      - name: Sürüm numarası
+        id: version
+        shell: bash
+        run: |
+          base=$(node -p "require('./package.json').version")
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            v="${GITHUB_REF#refs/tags/v}"
+          elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            v="$(echo "$base" | cut -d. -f1-2).$(git rev-list --count HEAD)"
+          else
+            v="$base"
+          fi
+          npm version "$v" --no-git-tag-version --allow-same-version >/dev/null
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Sürüm: $v"
+
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
@@ -39,14 +61,49 @@ jobs:
         run: npm run e2e
 
       - name: Kurulum dosyası
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         run: npx electron-builder --win --x64 --publish never
 
-      - name: Kurulum dosyasını GitHub Releases'a yayınla
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-        run: npx electron-builder --win --x64 --publish always
+      - name: Güncelleme bilgisi (latest.yml) üretildi mi
+        shell: bash
+        run: |
+          test -f release/latest.yml || { echo "release/latest.yml yok: kurulu uygulamalar bu sürümü göremez"; exit 1; }
+          grep -q "version: ${{ steps.version.outputs.version }}" release/latest.yml
+          cat release/latest.yml
+
+      - name: Sürümü GitHub Releases'a yayımla
+        if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          tag="v$V"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag zaten yayımlanmış, atlanıyor"
+            exit 0
+          fi
+          # Yenilikler: önceki sürümden bu yana main'e girenler (PR başlıkları).
+          prev=$(git describe --tags --abbrev=0 --match 'v*' --exclude "$tag" HEAD 2>/dev/null || true)
+          {
+            if [ -n "$prev" ]; then
+              git log --first-parent --pretty='- %s' "$prev..HEAD" | head -n 30
+            else
+              git log --first-parent --pretty='- %s' -n 10 HEAD
+            fi
+          } > notes.md
+          [ -s notes.md ] || echo "- Bakım" > notes.md
+          files=("release/Raphael-Kurulum-$V.exe" release/latest.yml)
+          for f in release/*.blockmap; do [ -f "$f" ] && files+=("$f"); done
+          # Önce taslak olarak yüklenir, dosyaların hepsi yerindeyken yayımlanır: uygulamalar yarım sürüm görmesin.
+          # Elle verilen eski bir etiket (ör. v0.2.0) son sürümün yerine geçmesin: yalnızca en büyük sürüm "son sürüm" olur.
+          latest=$(gh release view --json tagName -q .tagName 2>/dev/null || true)
+          make_latest=true
+          if [ -n "$latest" ] && ! node -e "process.exit(require('semver').gt(process.argv[1], process.argv[2]) ? 0 : 1)" "$V" "${latest#v}"; then
+            make_latest=false
+          fi
+          gh release create "$tag" "${files[@]}" --draft --target "$GITHUB_SHA" --title "Raphael $V" --notes-file notes.md
+          gh release edit "$tag" --draft=false --latest=$make_latest
+          echo "Yayımlandı: $tag"
 
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
@@ -54,5 +111,6 @@ jobs:
           name: Raphael-Windows
           path: |
             release/*.exe
+            release/latest.yml
             tests/e2e/output/*.png
           if-no-files-found: ignore

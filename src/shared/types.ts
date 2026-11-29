@@ -130,6 +130,20 @@ export interface GameState {
  */
 export type KeyStatus = 'none' | 'checking' | 'ok' | 'invalid' | 'offline' | 'unknown';
 
+/**
+ * Otomatik güncellemenin durumu (Ayarlar > Güncelleme).
+ * unsupported: kaynak koddan (npm start) çalışıyor ya da kapatılmış; idle: henüz denetlenmedi;
+ * latest: güncel; downloading: yeni sürüm iniyor; ready: indi, kurulmayı bekliyor; error: son deneme başarısız.
+ */
+export interface UpdateInfo {
+  state: 'unsupported' | 'idle' | 'checking' | 'latest' | 'downloading' | 'ready' | 'error';
+  version?: string; // bulunan yeni sürüm
+  percent?: number; // indirme yüzdesi (0-100)
+  checkedAt?: number; // son denetimin zamanı
+  error?: string; // kullanıcıya gösterilecek kısa açıklama
+  notes?: string[]; // yeni sürümün yenilikleri (düz metin satırları)
+}
+
 /** Uygulamanın kendi durumu ve ayarları (client ve oyundan bağımsız). */
 export interface AppInfo {
   version: string;
@@ -146,7 +160,8 @@ export interface AppInfo {
   hotkeyError?: string;
   openAtLogin: boolean;
   showOnChampSelect: boolean;
-  update?: { state: 'downloading' | 'ready'; version: string };
+  update: UpdateInfo;
+  autoInstallUpdates: boolean; // indirilen güncelleme oyun ve seçim dışındayken kendiliğinden kurulsun mu
   /** Dünya maçları tarayıcısı: ayarlar ve arka plan işleminden gelen son durum. */
   scanner?: { settings: import('./scanner').ScannerSettings; status?: import('./scanner').ScannerStatus };
 }
@@ -171,6 +186,7 @@ export interface ActionResult {
 export interface AppOptions {
   openAtLogin?: boolean;
   showOnChampSelect?: boolean;
+  autoInstallUpdates?: boolean;
 }
 
 export interface RaphaelBridge {
@@ -186,7 +202,11 @@ export interface RaphaelBridge {
   setOptions(options: AppOptions): Promise<void>;
   openRiotPortal(): Promise<void>;
   toggleOverlayMove(): Promise<void>;
+  /** GitHub'daki son sürüme hemen bakar. */
+  checkForUpdates(): Promise<ActionResult>;
   installUpdate(): Promise<void>;
+  /** Sürümler sayfasını (GitHub Releases) tarayıcıda açar. */
+  openReleases(): Promise<void>;
   openLog(): Promise<void>;
   setScanner(patch: Partial<import('./scanner').ScannerSettings>): Promise<ActionResult>;
   openScannerFolder(): Promise<void>;
