@@ -132,6 +132,12 @@ export function ScannerSection({ info, bridge }: { info: AppInfo; bridge: Raphae
           Maç sırasında bütün bölgelerde dur <span className="muted small">(kendi bölgen sıra, seçim ve maç sırasında her zaman durur)</span>
         </span>
       </label>
+      <label className="toggle">
+        <input type="checkbox" checked={settings.keepAwake} onChange={(e) => set({ keepAwake: e.target.checked })} />
+        <span>
+          Tarama sürerken bilgisayar uykuya geçmesin <span className="muted small">(ekran yine kapanır; dizüstünde kapağı kapatmak uyutur)</span>
+        </span>
+      </label>
 
       <table className="scan-table">
         <thead>

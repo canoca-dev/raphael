@@ -485,6 +485,7 @@ try {
   check([...scanTimelines.keys()].every((id) => scanDownloads.has(id)), "Timeline'ı yalnız indirilen maçların istendi");
   const log = fs.readFileSync(path.join(userData, 'raphael.log'), 'utf8');
   check(!log.includes('ERROR'), 'Günlükte hata yok');
+  check(log.includes('bilgisayarın uykuya geçmesi engellendi'), 'Tarama sürerken bilgisayarın uykuya geçmesi engellendi');
   check(!log.includes('RGAPI-'), 'API anahtarı günlüğe yazılmadı');
   console.log(`Riot API isteği: ${riotCalls.filter((c) => c.startsWith('/lol') || c.startsWith('/riot')).length}`);
 } catch (e) {

@@ -579,6 +579,7 @@ function setScanner(patch: unknown): ActionResult {
   const next: Partial<ScannerSettings> = { ...cur };
   if (typeof p.enabled === 'boolean') next.enabled = p.enabled;
   if (typeof p.pauseInGame === 'boolean') next.pauseInGame = p.pauseInGame;
+  if (typeof p.keepAwake === 'boolean') next.keepAwake = p.keepAwake;
   if (Array.isArray(p.routes)) next.routes = p.routes.filter(isRouteId);
   if (p.diskLimitGb !== undefined) {
     const gb = Number(p.diskLimitGb);
@@ -587,7 +588,7 @@ function setScanner(patch: unknown): ActionResult {
   }
   const normalized = normalizeScannerSettings(next);
   settings.set({ scanner: normalized });
-  log('info', `Tarayıcı ayarı: ${normalized.enabled ? 'açık' : 'kapalı'}, bölgeler ${normalized.routes.join(',') || 'yok'}, maçta dur ${normalized.pauseInGame}, disk ${normalized.diskLimitGb} GB`);
+  log('info', `Tarayıcı ayarı: ${normalized.enabled ? 'açık' : 'kapalı'}, bölgeler ${normalized.routes.join(',') || 'yok'}, maçta dur ${normalized.pauseInGame}, uyutma ${normalized.keepAwake}, disk ${normalized.diskLimitGb} GB`);
   syncScanner();
   pushApp();
   return { ok: true };

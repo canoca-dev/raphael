@@ -158,7 +158,7 @@ const appInfo = (key: AppInfo['key']['status']): AppInfo => ({
   update: mockUpdate(),
   // Örnek sayılar; gerçek değerler tarayıcı çalışınca gelir.
   scanner: {
-    settings: { enabled: true, routes: ['europe', 'asia', 'americas', 'sea'], pauseInGame: true, diskLimitGb: 40 },
+    settings: { enabled: true, routes: ['europe', 'asia', 'americas', 'sea'], pauseInGame: true, diskLimitGb: 40, keepAwake: true },
     status: {
       state: 'running',
       message: 'Client açık: Avrupa (Türkiye dahil) kotasının yarısı senin isteklerine ayrıldı.',

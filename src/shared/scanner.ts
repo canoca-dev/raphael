@@ -76,6 +76,7 @@ export interface ScannerSettings {
   routes: RouteId[]; // taranacak bölgeler
   pauseInGame: boolean; // maç sırasında bütün bölgelerde dur (kendi bölgen her zaman durur)
   diskLimitGb: number;
+  keepAwake: boolean; // tarama sürerken Windows uykuya geçmesin (ekran yine kapanabilir)
 }
 
 export const DEFAULT_SCANNER_SETTINGS: ScannerSettings = {
@@ -84,6 +85,7 @@ export const DEFAULT_SCANNER_SETTINGS: ScannerSettings = {
   pauseInGame: true,
   // Timeline'larla maç başına ~14 KB: tam hızla bir yama ~20 GB tutar, 40 GB'a bir yama ve fazlası sığar.
   diskLimitGb: 40,
+  keepAwake: true,
 };
 
 /** Diskte bundan az boş yer kalırsa sınıra gelinmese de tarama durur. */
@@ -102,7 +104,16 @@ export function normalizeScannerSettings(raw: Partial<ScannerSettings> | undefin
     routes,
     pauseInGame: typeof raw?.pauseInGame === 'boolean' ? raw.pauseInGame : d.pauseInGame,
     diskLimitGb: Number.isFinite(gb) ? Math.min(DISK_LIMIT_MAX_GB, Math.max(DISK_LIMIT_MIN_GB, Math.round(gb))) : d.diskLimitGb,
+    keepAwake: typeof raw?.keepAwake === 'boolean' ? raw.keepAwake : d.keepAwake,
   };
+}
+
+/**
+ * Bilgisayarın uykuya geçmesi engellensin mi: yalnız tarama gerçekten sürerken ya da senin maçın için kısa
+ * süre durmuşken. Anahtar yokken, disk dolunca ya da bir hata varken bilgisayar normal uyur.
+ */
+export function keepsAwake(settings: ScannerSettings | undefined, state: ScannerState | undefined): boolean {
+  return !!settings?.enabled && !!settings.keepAwake && (state === 'running' || state === 'paused' || state === 'starting');
 }
 
 /**

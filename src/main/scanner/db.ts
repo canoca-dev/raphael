@@ -246,11 +246,15 @@ export class ScanDb {
     this.setMeta('schema', String(SCHEMA_VERSION));
   }
 
-  /** Şema 1 -> 2: günlük sayaçlara zaman çizelgesi sütunları (yeni tablolar SCHEMA'da oluşur). */
+  /**
+   * Şema 1 -> 2: günlük sayaçlara zaman çizelgesi sütunları (yeni tablolar SCHEMA'da oluşur).
+   * Şema 1'in indirdiği maçların timeline'ı sonradan tamamlanır; remake'lerinki hiç istenmez.
+   */
   private migrateTo2() {
     const cols = new Set((this.db.prepare('PRAGMA table_info(daily)').all() as { name: string }[]).map((c) => c.name));
     this.tx(() => {
       for (const c of DAILY_COLUMNS) if (!cols.has(c)) this.db.exec(`ALTER TABLE daily ADD COLUMN ${c} INTEGER NOT NULL DEFAULT 0`);
+      this.db.exec('UPDATE matches SET timeline = 2 WHERE remake = 1 AND timeline = 0');
     });
   }
 

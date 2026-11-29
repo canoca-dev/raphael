@@ -6,7 +6,7 @@ import { ScanDb } from '../src/main/scanner/db';
 import { comparePatch, extractMatch, patchOf, puuidHash, tierScore } from '../src/main/scanner/extract';
 import { describeLimits, HostBudget, parseCountHeader, parseRateHeader } from '../src/main/scanner/ratelimit';
 import { decodeTimeline, encodeTimeline, type Dict } from '../src/main/scanner/timeline';
-import { normalizeScannerSettings, routeOfPlatform } from '../src/shared/scanner';
+import { keepsAwake, normalizeScannerSettings, routeOfPlatform } from '../src/shared/scanner';
 import { fakeMatchJson, fakeTimelineJson } from './scanner-fake';
 
 const puuids = (p: string) => Array.from({ length: 10 }, (_, i) => `${p}-${i}`);
@@ -342,9 +342,16 @@ describe('zaman çizelgesi', () => {
     db.close();
   });
 
-  it('şema 1 veritabanını yükseltir: günlük sayaçlara timeline sütunları eklenir, veri kalır', () => {
+  it('şema 1 veritabanını yükseltir: günlük sayaçlara timeline sütunları eklenir, veri kalır, eski maçların timeline\'ı tamamlanır', () => {
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'raphael-mig-')), 'm.db');
     let db = new ScanDb(file);
+    // Şema 1'in indirdiği maçlar: hepsinde timeline = 0, remake'te de
+    const ex = extractMatch(fakeMatchJson({ id: 'KR_9', platform: 'KR', puuids: puuids('k'), start: 0 }), () => undefined);
+    const rm = extractMatch(fakeMatchJson({ id: 'KR_10', platform: 'KR', puuids: puuids('r'), start: 0, remake: true }), () => undefined);
+    if (!ex.ok || !rm.ok) throw new Error('extract');
+    const row = db.insertMatch(ex.match, ex.participants, ex.bans, { wireBytes: 1, rawBytes: 1, nowSec: 0 })!;
+    db.insertMatch(rm.match, rm.participants, rm.bans, { wireBytes: 1, rawBytes: 1, nowSec: 0 });
+    db.db.exec('UPDATE matches SET timeline = 0');
     // Şema 1'in günlük tablosu
     db.db.exec(`DROP TABLE daily; CREATE TABLE daily (day TEXT NOT NULL, route TEXT NOT NULL, matches INTEGER NOT NULL DEFAULT 0, requests INTEGER NOT NULL DEFAULT 0,
       wire_bytes INTEGER NOT NULL DEFAULT 0, match_wire_bytes INTEGER NOT NULL DEFAULT 0, match_raw_bytes INTEGER NOT NULL DEFAULT 0,
@@ -357,19 +364,35 @@ describe('zaman çizelgesi', () => {
     expect(db.daily('2026-11-27')).toEqual([expect.objectContaining({ route: 'europe', matches: 7, requests: 9, timelines: 0 })]);
     db.addDaily('2026-11-27', 'europe', { timelines: 2, timeline_stored_bytes: 100 });
     expect(db.daily('2026-11-27')[0]).toMatchObject({ matches: 7, timelines: 2, timeline_stored_bytes: 100 });
+    // Normal maçın timeline'ı istenir, remake'inki istenmez
+    expect(db.nextMissingTimeline('asia', ['16.3'])).toEqual({ id: row, match_id: 'KR_9' });
+    db.saveTimeline(row, null);
+    expect(db.nextMissingTimeline('asia', ['16.3'])).toBeUndefined();
     db.close();
   });
 });
 
 describe('tarayıcı ayarları', () => {
   it('bozuk ayarları düzeltir', () => {
-    expect(normalizeScannerSettings(undefined)).toEqual({ enabled: true, routes: ['europe', 'asia', 'americas', 'sea'], pauseInGame: true, diskLimitGb: 40 });
+    expect(normalizeScannerSettings(undefined)).toEqual({ enabled: true, routes: ['europe', 'asia', 'americas', 'sea'], pauseInGame: true, diskLimitGb: 40, keepAwake: true });
     expect(normalizeScannerSettings({ enabled: false, routes: ['asia', 'xx' as never, 'europe'], diskLimitGb: 0.2 })).toEqual({
       enabled: false,
       routes: ['europe', 'asia'],
       pauseInGame: true,
       diskLimitGb: 1,
+      keepAwake: true,
     });
     expect(normalizeScannerSettings({ diskLimitGb: 'çok' as never }).diskLimitGb).toBe(40);
+    expect(normalizeScannerSettings({ keepAwake: false }).keepAwake).toBe(false);
+  });
+
+  it('bilgisayarı yalnız tarama sürerken uyanık tutar', () => {
+    const on = normalizeScannerSettings(undefined);
+    expect(keepsAwake(on, 'running')).toBe(true);
+    expect(keepsAwake(on, 'paused')).toBe(true); // senin maçın bitince devam edecek
+    for (const s of ['off', 'no-key', 'key-invalid', 'disk-full', 'error', 'unavailable'] as const) expect(keepsAwake(on, s)).toBe(false);
+    expect(keepsAwake({ ...on, keepAwake: false }, 'running')).toBe(false);
+    expect(keepsAwake({ ...on, enabled: false }, 'running')).toBe(false);
+    expect(keepsAwake(undefined, 'running')).toBe(false);
   });
 });
