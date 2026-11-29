@@ -76,14 +76,20 @@ export interface ScannerSettings {
   routes: RouteId[]; // taranacak bölgeler
   pauseInGame: boolean; // maç sırasında bütün bölgelerde dur (kendi bölgen her zaman durur)
   diskLimitGb: number;
+  keepAwake: boolean; // tarama sürerken Windows uykuya geçmesin (ekran yine kapanabilir)
 }
 
 export const DEFAULT_SCANNER_SETTINGS: ScannerSettings = {
   enabled: true,
   routes: [...ROUTE_IDS],
   pauseInGame: true,
-  diskLimitGb: 10,
+  // Timeline'larla maç başına ~14 KB: tam hızla bir yama ~20 GB tutar, 40 GB'a bir yama ve fazlası sığar.
+  diskLimitGb: 40,
+  keepAwake: true,
 };
+
+/** Diskte bundan az boş yer kalırsa sınıra gelinmese de tarama durur. */
+export const MIN_FREE_DISK_GB = 5;
 
 export const DISK_LIMIT_MIN_GB = 1;
 export const DISK_LIMIT_MAX_GB = 500;
@@ -98,7 +104,16 @@ export function normalizeScannerSettings(raw: Partial<ScannerSettings> | undefin
     routes,
     pauseInGame: typeof raw?.pauseInGame === 'boolean' ? raw.pauseInGame : d.pauseInGame,
     diskLimitGb: Number.isFinite(gb) ? Math.min(DISK_LIMIT_MAX_GB, Math.max(DISK_LIMIT_MIN_GB, Math.round(gb))) : d.diskLimitGb,
+    keepAwake: typeof raw?.keepAwake === 'boolean' ? raw.keepAwake : d.keepAwake,
   };
+}
+
+/**
+ * Bilgisayarın uykuya geçmesi engellensin mi: yalnız tarama gerçekten sürerken ya da senin maçın için kısa
+ * süre durmuşken. Anahtar yokken, disk dolunca ya da bir hata varken bilgisayar normal uyur.
+ */
+export function keepsAwake(settings: ScannerSettings | undefined, state: ScannerState | undefined): boolean {
+  return !!settings?.enabled && !!settings.keepAwake && (state === 'running' || state === 'paused' || state === 'starting');
 }
 
 /**
@@ -123,6 +138,17 @@ export interface RouteStatus {
   platforms: number;
   limitedToday: number; // bugün alınan 429 (kota aşımı) yanıtı
   lastError?: string;
+  /** Güncel yamada indirilen maç ve saklanan zaman çizelgesi. */
+  patchMatches: number;
+  patchTimelines: number;
+  /**
+   * Güncel yamada bu bölgede oynanan (en az bir Zümrüt+ oyunculu, Tek/Çift) maç tahmini.
+   * Örneklenen oyuncuların yama başından beri oynadığı maçlardan hesaplanır; yeterli veri yoksa yok.
+   * partial: bölgenin bazı sunucuları için henüz tahmin yok (sayı en az bu kadar).
+   */
+  estimate?: { played: number; perDay: number; sample: number; partial: boolean };
+  /** Son bir saatin hızıyla günde indirilen maç (timeline dahil). */
+  downloadPerDay?: number;
 }
 
 export interface ScannerStatus {
@@ -142,6 +168,15 @@ export interface ScannerStatus {
   /** Maç başına ortalama indirme (bugünkü maçlardan). */
   matchWireBytes?: number;
   matchRawBytes?: number;
+  /** Bugün indirilen zaman çizelgesi ve ortalama boyutları: indirilen (sıkıştırılmış), açılmış, saklanan. */
+  todayTimelines: number;
+  timelineWireBytes?: number;
+  timelineRawBytes?: number;
+  timelineStoredBytes?: number;
+  /** Güncel yama ve bu veride görülen başlangıcı (ms; en erken sunucu). */
+  currentPatch?: { patch: string; since?: number };
+  /** Veritabanının bulunduğu diskteki boş yer. */
+  diskFreeBytes?: number;
   /**
    * Bölgelerin ayrı kota sayılıp sayılmadığı, Riot'un yanıt başlıklarından ölçülür.
    * separate: ayrı · shared: ortak · unknown: henüz yeterli örnek yok.
@@ -195,9 +230,12 @@ export function placeholderStatus(state: ScannerState, message: string | undefin
       crawled: 0,
       platforms: r.platforms.length,
       limitedToday: 0,
+      patchMatches: 0,
+      patchTimelines: 0,
     })),
     totalMatches: 0,
     todayMatches: 0,
+    todayTimelines: 0,
     todayRequests: 0,
     todayWireBytes: 0,
     dbBytes: 0,

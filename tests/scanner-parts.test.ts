@@ -5,8 +5,9 @@ import { describe, expect, it } from 'vitest';
 import { ScanDb } from '../src/main/scanner/db';
 import { comparePatch, extractMatch, patchOf, puuidHash, tierScore } from '../src/main/scanner/extract';
 import { describeLimits, HostBudget, parseCountHeader, parseRateHeader } from '../src/main/scanner/ratelimit';
-import { normalizeScannerSettings, routeOfPlatform } from '../src/shared/scanner';
-import { fakeMatchJson } from './scanner-fake';
+import { decodeTimeline, encodeTimeline, type Dict } from '../src/main/scanner/timeline';
+import { keepsAwake, normalizeScannerSettings, routeOfPlatform } from '../src/shared/scanner';
+import { fakeMatchJson, fakeTimelineJson } from './scanner-fake';
 
 const puuids = (p: string) => Array.from({ length: 10 }, (_, i) => `${p}-${i}`);
 
@@ -166,8 +167,8 @@ describe('veritabanı', () => {
     expect(db.enqueue(['EUW1_1', 'EUW1_2', 'EUW1_1'], 'europe', 100)).toBe(2);
     const ex = extractMatch(fakeMatchJson({ id: 'EUW1_1', platform: 'EUW1', puuids: puuids('e'), start: 0 }), () => undefined);
     if (!ex.ok) throw new Error('extract');
-    expect(db.insertMatch(ex.match, ex.participants, ex.bans, { wireBytes: 10, rawBytes: 60, nowSec: 100 })).toBe(true);
-    expect(db.insertMatch(ex.match, ex.participants, ex.bans, { wireBytes: 10, rawBytes: 60, nowSec: 100 })).toBe(false);
+    expect(db.insertMatch(ex.match, ex.participants, ex.bans, { wireBytes: 10, rawBytes: 60, nowSec: 100 })).toBeTypeOf('number');
+    expect(db.insertMatch(ex.match, ex.participants, ex.bans, { wireBytes: 10, rawBytes: 60, nowSec: 100 })).toBeUndefined();
     expect(db.enqueue(['EUW1_1'], 'europe', 101)).toBe(0); // zaten saklı
     db.skip('EUW1_2', '404', 101);
     expect(db.enqueue(['EUW1_2'], 'europe', 102)).toBe(0); // atlanmış
@@ -251,15 +252,147 @@ describe('veritabanı', () => {
   });
 });
 
+describe('zaman çizelgesi', () => {
+  const memDict = (): Dict & { size: () => number } => {
+    const ids = new Map<string, number>();
+    const strs = [''];
+    return {
+      id: (x) => ids.get(x) ?? (ids.set(x, strs.push(x) - 1), strs.length - 1),
+      str: (i) => strs[i],
+      size: () => strs.length - 1,
+    };
+  };
+
+  it('kayıpsız sıkıştırır: kareler, olay alanları, asist listesi, konum; hasar dökümlerini atar', () => {
+    const dict = memDict();
+    const raw = fakeTimelineJson('KR_123', 30);
+    const enc = encodeTimeline(raw, dict);
+    if (!enc.ok) throw new Error(enc.reason);
+    expect(enc.frames).toBe(31);
+    expect(enc.data.length).toBeLessThan(JSON.stringify(raw).length / 20);
+    const tl = decodeTimeline(enc.data, dict);
+    expect(tl.frameInterval).toBe(60_000);
+    expect(tl.end).toBe('GameComplete');
+    expect(tl.frames[30].t).toBe(30 * 60_000);
+    for (const [m, p] of [
+      [0, 1],
+      [17, 6],
+      [30, 10],
+    ]) {
+      const src = (raw.info.frames[m].participantFrames as Record<string, any>)[String(p)];
+      expect(tl.frames[m].players[p - 1]).toMatchObject({
+        totalGold: src.totalGold,
+        currentGold: src.currentGold,
+        xp: src.xp,
+        level: src.level,
+        minionsKilled: src.minionsKilled,
+        jungleMinionsKilled: src.jungleMinionsKilled,
+        'position.x': src.position.x,
+        'position.y': src.position.y,
+        'damageStats.totalDamageDoneToChampions': src.damageStats.totalDamageDoneToChampions,
+      });
+    }
+    const srcEvents = raw.info.frames.flatMap((f) => f.events);
+    expect(tl.events).toHaveLength(srcEvents.length);
+    expect(tl.events[0]).toEqual({ t: 1100, type: 'ITEM_PURCHASED', participantId: 1, itemId: 1055 });
+    const kill = tl.events.find((e) => e.type === 'CHAMPION_KILL')!;
+    expect(kill).toEqual({ t: 355_000, type: 'CHAMPION_KILL', killerId: 3, victimId: 8, assistingParticipantIds: [1, 2], bounty: 300, shutdownBounty: 0, killStreakLength: 0, 'position.x': 7000, 'position.y': 7100 });
+    expect(tl.events.at(-1)).toEqual({ t: 30 * 60_000, type: 'GAME_END', winningTeam: 100 });
+  });
+
+  it('Riot yeni bir olay ya da alan eklerse onu da saklar; yazı değerleri sözlükte bir kez tutulur', () => {
+    const dict = memDict();
+    const raw = fakeTimelineJson('EUW1_5', 3);
+    raw.info.frames[2].events.push({ type: 'YENI_OLAY', timestamp: 125_000, participantId: 4, yeniAlan: 'DEGER', oran: 1.6, aktif: true } as never);
+    const before = dict.size();
+    const enc = encodeTimeline(raw, dict);
+    if (!enc.ok) throw new Error(enc.reason);
+    const e = decodeTimeline(enc.data, dict).events.find((x) => x.type === 'YENI_OLAY');
+    expect(e).toEqual({ t: 125_000, type: 'YENI_OLAY', participantId: 4, yeniAlan: 'DEGER', oran: 2, aktif: 1 });
+    const grown = dict.size() - before;
+    encodeTimeline(fakeTimelineJson('EUW1_6', 3), dict);
+    expect(dict.size() - before).toBe(grown); // ikinci maçta yeni sözlük kaydı yok
+  });
+
+  it('karesi olmayan ya da bozuk yanıtı reddeder', () => {
+    expect(encodeTimeline({}, memDict())).toEqual({ ok: false, reason: 'kare-yok' });
+    expect(encodeTimeline({ info: { frames: [{ timestamp: 0, events: [] }] } }, memDict())).toEqual({ ok: false, reason: 'oyuncu-yok' });
+  });
+
+  it('veritabanına yazılır, sözlük kapatıp açınca da çözer; remake maçının timeline\'ı istenmez', () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'raphael-tl-')), 'm.db');
+    let db = new ScanDb(file);
+    const dict: Dict = { id: (x) => db.dictAdd(x), str: () => undefined };
+    const ex = extractMatch(fakeMatchJson({ id: 'KR_9', platform: 'KR', puuids: puuids('k'), start: 0 }), () => undefined);
+    const rm = extractMatch(fakeMatchJson({ id: 'KR_10', platform: 'KR', puuids: puuids('r'), start: 0, remake: true }), () => undefined);
+    if (!ex.ok || !rm.ok) throw new Error('extract');
+    const row = db.insertMatch(ex.match, ex.participants, ex.bans, { wireBytes: 1, rawBytes: 1, nowSec: 0 })!;
+    db.insertMatch(rm.match, rm.participants, rm.bans, { wireBytes: 1, rawBytes: 1, nowSec: 0 });
+    expect(db.nextMissingTimeline('asia', ['16.3'])).toEqual({ id: row, match_id: 'KR_9' }); // remake listede yok
+    const enc = encodeTimeline(fakeTimelineJson('KR_9', 12), dict);
+    if (!enc.ok) throw new Error(enc.reason);
+    db.saveTimeline(row, enc.data);
+    expect(db.nextMissingTimeline('asia', ['16.3'])).toBeUndefined();
+    db.close();
+    db = new ScanDb(file);
+    const strs = new Map(db.dictEntries().map((d) => [d.id, d.s]));
+    const tl = decodeTimeline(db.timeline('KR_9')!, { id: () => 0, str: (i) => strs.get(i) });
+    expect(tl.frames).toHaveLength(13);
+    expect(tl.events.some((e) => e.type === 'CHAMPION_SPECIAL_KILL' && e.killType === 'KILL_FIRST_BLOOD')).toBe(true);
+    db.close();
+  });
+
+  it('şema 1 veritabanını yükseltir: günlük sayaçlara timeline sütunları eklenir, veri kalır, eski maçların timeline\'ı tamamlanır', () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'raphael-mig-')), 'm.db');
+    let db = new ScanDb(file);
+    // Şema 1'in indirdiği maçlar: hepsinde timeline = 0, remake'te de
+    const ex = extractMatch(fakeMatchJson({ id: 'KR_9', platform: 'KR', puuids: puuids('k'), start: 0 }), () => undefined);
+    const rm = extractMatch(fakeMatchJson({ id: 'KR_10', platform: 'KR', puuids: puuids('r'), start: 0, remake: true }), () => undefined);
+    if (!ex.ok || !rm.ok) throw new Error('extract');
+    const row = db.insertMatch(ex.match, ex.participants, ex.bans, { wireBytes: 1, rawBytes: 1, nowSec: 0 })!;
+    db.insertMatch(rm.match, rm.participants, rm.bans, { wireBytes: 1, rawBytes: 1, nowSec: 0 });
+    db.db.exec('UPDATE matches SET timeline = 0');
+    // Şema 1'in günlük tablosu
+    db.db.exec(`DROP TABLE daily; CREATE TABLE daily (day TEXT NOT NULL, route TEXT NOT NULL, matches INTEGER NOT NULL DEFAULT 0, requests INTEGER NOT NULL DEFAULT 0,
+      wire_bytes INTEGER NOT NULL DEFAULT 0, match_wire_bytes INTEGER NOT NULL DEFAULT 0, match_raw_bytes INTEGER NOT NULL DEFAULT 0,
+      limited INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, route)) WITHOUT ROWID;
+      INSERT INTO daily(day, route, matches, requests) VALUES ('2026-11-27', 'europe', 7, 9);`);
+    db.setMeta('schema', '1');
+    db.close();
+    db = new ScanDb(file);
+    expect(db.getMeta('schema')).toBe('2');
+    expect(db.daily('2026-11-27')).toEqual([expect.objectContaining({ route: 'europe', matches: 7, requests: 9, timelines: 0 })]);
+    db.addDaily('2026-11-27', 'europe', { timelines: 2, timeline_stored_bytes: 100 });
+    expect(db.daily('2026-11-27')[0]).toMatchObject({ matches: 7, timelines: 2, timeline_stored_bytes: 100 });
+    // Normal maçın timeline'ı istenir, remake'inki istenmez
+    expect(db.nextMissingTimeline('asia', ['16.3'])).toEqual({ id: row, match_id: 'KR_9' });
+    db.saveTimeline(row, null);
+    expect(db.nextMissingTimeline('asia', ['16.3'])).toBeUndefined();
+    db.close();
+  });
+});
+
 describe('tarayıcı ayarları', () => {
   it('bozuk ayarları düzeltir', () => {
-    expect(normalizeScannerSettings(undefined)).toEqual({ enabled: true, routes: ['europe', 'asia', 'americas', 'sea'], pauseInGame: true, diskLimitGb: 10 });
+    expect(normalizeScannerSettings(undefined)).toEqual({ enabled: true, routes: ['europe', 'asia', 'americas', 'sea'], pauseInGame: true, diskLimitGb: 40, keepAwake: true });
     expect(normalizeScannerSettings({ enabled: false, routes: ['asia', 'xx' as never, 'europe'], diskLimitGb: 0.2 })).toEqual({
       enabled: false,
       routes: ['europe', 'asia'],
       pauseInGame: true,
       diskLimitGb: 1,
+      keepAwake: true,
     });
-    expect(normalizeScannerSettings({ diskLimitGb: 'çok' as never }).diskLimitGb).toBe(10);
+    expect(normalizeScannerSettings({ diskLimitGb: 'çok' as never }).diskLimitGb).toBe(40);
+    expect(normalizeScannerSettings({ keepAwake: false }).keepAwake).toBe(false);
+  });
+
+  it('bilgisayarı yalnız tarama sürerken uyanık tutar', () => {
+    const on = normalizeScannerSettings(undefined);
+    expect(keepsAwake(on, 'running')).toBe(true);
+    expect(keepsAwake(on, 'paused')).toBe(true); // senin maçın bitince devam edecek
+    for (const s of ['off', 'no-key', 'key-invalid', 'disk-full', 'error', 'unavailable'] as const) expect(keepsAwake(on, s)).toBe(false);
+    expect(keepsAwake({ ...on, keepAwake: false }, 'running')).toBe(false);
+    expect(keepsAwake({ ...on, enabled: false }, 'running')).toBe(false);
+    expect(keepsAwake(undefined, 'running')).toBe(false);
   });
 });

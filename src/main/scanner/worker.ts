@@ -2,6 +2,8 @@
 // Arayüzden ve ana süreçten ayrı çalışır: veritabanı yazarken ya da eski yamayı özetlerken
 // uygulamanın geri kalanı takılmaz; çökerse ana süreç yeniden başlatır.
 
+import fs from 'node:fs';
+import path from 'node:path';
 import type { FromWorker, ToWorker } from '../../shared/scanner';
 import type { ScanDb } from './db';
 import type { Scanner } from './scanner';
@@ -43,10 +45,21 @@ async function init(msg: Extract<ToWorker, { type: 'init' }>) {
     onKeyRejected: () => send({ type: 'key-rejected' }),
     debugDir: msg.debugDir,
     dbPath: msg.dbPath,
+    freeBytes: () => freeBytes(msg.dbPath),
   });
   if (pendingConfig) scanner.configure(pendingConfig);
   if (pendingActivity) scanner.setActivity(pendingActivity.activity);
   scanner.start();
+}
+
+/** Veritabanının bulunduğu diskteki boş yer (okunamazsa undefined). */
+function freeBytes(dbPath: string): number | undefined {
+  try {
+    const st = fs.statfsSync(path.dirname(dbPath));
+    return Number(st.bavail) * Number(st.bsize);
+  } catch {
+    return undefined;
+  }
 }
 
 async function stop() {

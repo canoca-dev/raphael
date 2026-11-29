@@ -1,5 +1,5 @@
-import { utilityProcess, type UtilityProcess } from 'electron';
-import { placeholderStatus, type FromWorker, type ScanActivity, type ScannerSettings, type ScannerStatus, type ToWorker } from '../../shared/scanner';
+import { powerSaveBlocker, utilityProcess, type UtilityProcess } from 'electron';
+import { keepsAwake, placeholderStatus, type FromWorker, type ScanActivity, type ScannerSettings, type ScannerStatus, type ToWorker } from '../../shared/scanner';
 
 // Ana süreç tarafı: tarayıcının arka plan işlemini başlatır, ayarları ve client durumunu ona iletir,
 // çökerse yeniden başlatır.
@@ -26,6 +26,7 @@ export class ScannerHost {
   private activityMsg?: Extract<ToWorker, { type: 'activity' }>;
   private lastStatus?: ScannerStatus;
   private exited?: () => void;
+  private awakeId?: number;
 
   constructor(private opts: ScannerHostOptions) {}
 
@@ -90,13 +91,28 @@ export class ScannerHost {
     const settings = this.config?.settings;
     if (!settings) return;
     this.lastStatus = { ...placeholderStatus(state, message, settings), dbPath: this.opts.init.dbPath };
+    this.syncAwake();
     this.opts.onStatus();
+  }
+
+  /** Tarama sürerken Windows'un uykuya geçmesini engeller (ekran yine kapanabilir); durunca bırakır. */
+  private syncAwake(force?: boolean) {
+    const want = force ?? keepsAwake(this.config?.settings, this.lastStatus?.state);
+    if (want && this.awakeId === undefined) {
+      this.awakeId = powerSaveBlocker.start('prevent-app-suspension');
+      this.opts.log('info', 'Tarama sürüyor: bilgisayarın uykuya geçmesi engellendi');
+    } else if (!want && this.awakeId !== undefined) {
+      powerSaveBlocker.stop(this.awakeId);
+      this.awakeId = undefined;
+      this.opts.log('info', 'Tarama durdu: bilgisayar yeniden uyuyabilir');
+    }
   }
 
   private onMessage(m: FromWorker) {
     if (!m || typeof m !== 'object') return;
     if (m.type === 'status') {
       this.lastStatus = m.status;
+      this.syncAwake();
       this.opts.onStatus();
     } else if (m.type === 'log') {
       this.opts.log(m.level, `Tarayıcı: ${m.msg}`);
@@ -108,6 +124,7 @@ export class ScannerHost {
   configure(key: string | undefined, settings: ScannerSettings, keyStatus?: string) {
     this.config = { type: 'config', key, settings, keyStatus };
     this.child?.postMessage(this.config);
+    this.syncAwake();
   }
 
   activity(a: ScanActivity) {
@@ -121,6 +138,7 @@ export class ScannerHost {
   async stop(): Promise<void> {
     this.stopping = true;
     clearTimeout(this.restartTimer);
+    this.syncAwake(false);
     const child = this.child;
     if (!child) return;
     await new Promise<void>((resolve) => {

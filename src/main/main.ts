@@ -105,14 +105,30 @@ function makeRiot(key: string, report: boolean): RiotApi {
 function onRiotResult(err?: RiotError) {
   engine.reportApiResult(err);
   if (!err || err.status === 404) setKeyStatus('ok');
-  else if (err.status === 401 || err.status === 403) setKeyStatus('invalid');
+  else if (err.status === 401 || err.status === 403) {
+    if (keySource === 'settings' && envFallbackTried !== apiKey) void checkActiveKey();
+    else setKeyStatus('invalid');
+  }
 }
 
-/** Ayarlardaki anahtar önceliklidir; yoksa .env (geliştirme) kullanılır. */
+/**
+ * Ayarlardaki anahtar önceliklidir; yoksa .env kullanılır. İkisi farklıysa ve .env, anahtar Ayarlar'a
+ * kaydedildikten sonra değiştiyse .env'deki daha yenidir (ör. kalıcı anahtar .env'e yazıldı).
+ */
 async function loadKey() {
   const stored = await settings.getApiKey();
-  if (stored) applyKey(stored, 'settings', settings.get('apiKey')?.savedAt);
+  const savedAt = settings.get('apiKey')?.savedAt;
+  if (stored && !(envConfig.apiKey && envConfig.apiKey !== stored && envChangedAfter(savedAt))) applyKey(stored, 'settings', savedAt);
   else applyKey(envConfig.apiKey, envConfig.apiKey ? 'env' : undefined);
+}
+
+function envChangedAfter(ms: number | undefined): boolean {
+  if (!envConfig.envFile || !ms) return false;
+  try {
+    return fs.statSync(envConfig.envFile).mtimeMs > ms;
+  } catch {
+    return false;
+  }
 }
 
 function applyKey(key: string | undefined, source: 'settings' | 'env' | undefined, savedAt?: number, knownStatus?: KeyStatus) {
@@ -134,7 +150,28 @@ async function checkActiveKey(showChecking = false) {
   if (showChecking) setKeyStatus('checking');
   const r = await current.checkKey();
   if (current !== riot) return; // bu sırada anahtar değişti
+  if (r === 'invalid' && (await useEnvKeyInstead())) return;
   setKeyStatus(r === 'ok' ? 'ok' : r === 'invalid' ? 'invalid' : r === 'offline' ? 'offline' : 'unknown');
+}
+
+/**
+ * Ayarlardaki anahtar reddedildiyse ve .env'de çalışan başka bir anahtar varsa ona geçer.
+ * Örnek: günlük anahtar Ayarlar'a kaydedilmişti, sonra kalıcı (Personal) anahtar .env'e yazıldı.
+ */
+let envFallbackTried: string | undefined;
+async function useEnvKeyInstead(): Promise<boolean> {
+  if (keySource !== 'settings' || !apiKey || envFallbackTried === apiKey) return false;
+  const rejected = apiKey;
+  envFallbackTried = rejected;
+  loadEnvConfig(); // .env uygulama açıkken düzenlenmiş olabilir
+  const envKey = envConfig.apiKey;
+  if (!envKey || envKey === rejected) return false;
+  if ((await makeRiot(envKey, false).checkKey()) !== 'ok' || apiKey !== rejected) return false;
+  await settings.setApiKey(undefined);
+  applyKey(envKey, 'env', undefined, 'ok');
+  log('info', 'Ayarlardaki anahtar reddedildi; .env içindeki çalışan anahtara geçildi');
+  setKeyNotice(".env dosyasındaki anahtar çalışıyor ve kullanılıyor; Ayarlar'daki süresi dolmuş anahtar silindi.");
+  return true;
 }
 
 function setKeyStatus(s: KeyStatus) {
@@ -542,6 +579,7 @@ function setScanner(patch: unknown): ActionResult {
   const next: Partial<ScannerSettings> = { ...cur };
   if (typeof p.enabled === 'boolean') next.enabled = p.enabled;
   if (typeof p.pauseInGame === 'boolean') next.pauseInGame = p.pauseInGame;
+  if (typeof p.keepAwake === 'boolean') next.keepAwake = p.keepAwake;
   if (Array.isArray(p.routes)) next.routes = p.routes.filter(isRouteId);
   if (p.diskLimitGb !== undefined) {
     const gb = Number(p.diskLimitGb);
@@ -550,7 +588,7 @@ function setScanner(patch: unknown): ActionResult {
   }
   const normalized = normalizeScannerSettings(next);
   settings.set({ scanner: normalized });
-  log('info', `Tarayıcı ayarı: ${normalized.enabled ? 'açık' : 'kapalı'}, bölgeler ${normalized.routes.join(',') || 'yok'}, maçta dur ${normalized.pauseInGame}, disk ${normalized.diskLimitGb} GB`);
+  log('info', `Tarayıcı ayarı: ${normalized.enabled ? 'açık' : 'kapalı'}, bölgeler ${normalized.routes.join(',') || 'yok'}, maçta dur ${normalized.pauseInGame}, uyutma ${normalized.keepAwake}, disk ${normalized.diskLimitGb} GB`);
   syncScanner();
   pushApp();
   return { ok: true };

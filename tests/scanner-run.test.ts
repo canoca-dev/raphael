@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ScanDb } from '../src/main/scanner/db';
-import { Scanner, type ScannerDeps } from '../src/main/scanner/scanner';
+import { parseMatchId, Scanner, type ScannerDeps } from '../src/main/scanner/scanner';
+import { decodeTimeline } from '../src/main/scanner/timeline';
 import { DEFAULT_SCANNER_SETTINGS, ROUTES, type ScannerSettings, type ScannerStatus } from '../src/shared/scanner';
 import { FakeRiot, seeded, VirtualClock } from './scanner-fake';
 
@@ -52,24 +53,54 @@ function rig(o: { riot?: FakeRiot; clock?: VirtualClock; db?: ScanDb; settings?:
 
 const count = (db: ScanDb, sql: string) => Number((db.db.prepare(sql).get() as { n: number }).n);
 
+/** Oyuncuların hepsini "bakım zamanı geldi" yapar (12-24 saatlik bekleme yerine). */
+const makePlayersDue = (db: ScanDb) => db.db.exec('UPDATE players SET next_at = 0');
+
+const dbDict = (db: ScanDb) => {
+  const m = new Map(db.dictEntries().map((d) => [d.id, d.s]));
+  return { id: () => 0, str: (i: number) => m.get(i) };
+};
+
 describe('dünya maçları tarayıcısı', () => {
-  it('bir saatte kotayı aşmadan dört bölgeden maç toplar, aynı maçı iki kez indirmez', async () => {
+  it('bir saatte kotayı aşmadan dört bölgeden güncel yamanın maçlarını timeline\'larıyla toplar, hiçbirini iki kez indirmez', async () => {
     const clock = new VirtualClock();
-    const r = rig({ clock, riot: new FakeRiot(clock, { matchesPerPlatform: 2000 }) });
+    const r = rig({ clock, riot: new FakeRiot(clock, { matchesPerPlatform: 3000 }) });
     await r.clock.advance(60 * MIN);
     const { riot, db } = r;
     expect(riot.limited).toBe(0); // hiç 429 yok
     expect(Math.max(...riot.downloads.values())).toBe(1); // her maç bir kez
+    expect(Math.max(...riot.timelines.values())).toBe(1); // her timeline bir kez
     const perRoute = r.scanner.status().routes;
     for (const rt of perRoute) {
-      // %90 payla 2 dk'da 90 istek -> saatte en fazla 2700. Kotanın neredeyse tamamı kullanılmalı,
-      // çoğu da maç indirmeye gitmeli (kalanı oyuncuların maç kimlik listeleri).
+      // %90 payla 2 dk'da 90 istek -> saatte en fazla 2700. Kotanın neredeyse tamamı kullanılmalı;
+      // her maç 2 istek (maç + timeline), kalanı oyuncuların maç kimlik listeleri.
       expect(riot.callsTo(rt.id), rt.id).toBeGreaterThan(2600);
       expect(riot.callsTo(rt.id), rt.id).toBeLessThanOrEqual(2701);
-      expect(rt.total, rt.id).toBeGreaterThan(2000);
+      expect(rt.total, rt.id).toBeGreaterThan(1150);
       expect(rt.total).toBe(rt.today);
+      expect(rt.patchMatches, rt.id).toBe(rt.total);
+      expect(rt.patchTimelines, rt.id).toBeGreaterThanOrEqual(rt.patchMatches - 1); // son inen maçın timeline'ı sırada olabilir
       expect(rt.limitedToday).toBe(0);
     }
+    // Yalnız güncel yama saklandı; yama sınırını bulmak için sunucu başına birkaç eski maç indirildi.
+    expect(db.patchCounts().map((p) => p.patch)).toEqual(['16.23']);
+    for (const pl of riot.players.keys()) expect(riot.oldDownloads(pl), pl).toBeLessThanOrEqual(10);
+    // Sunucu başına yamanın başladığı an bulundu: son eski maç ile ilk yeni maç arasında
+    for (const b of db.patchBounds()) {
+      expect(b.patch).toBe('16.23');
+      expect(b.old_at! * 1000, b.platform).toBeLessThan(riot.patchStarts.get(b.platform)!);
+      expect(b.first_at! * 1000, b.platform).toBeGreaterThanOrEqual(riot.patchStarts.get(b.platform)!);
+    }
+    expect(count(db, 'SELECT COUNT(*) AS n FROM timelines')).toBe(count(db, 'SELECT COUNT(*) AS n FROM matches WHERE timeline = 1'));
+    // Saklanan timeline geri açılınca Riot'un verdiğiyle aynı
+    const anyId = [...riot.timelines.keys()][0];
+    const tl = decodeTimeline(db.timeline(anyId)!, dbDict(db));
+    expect(tl.frames).toHaveLength(11);
+    expect(tl.frames[5].players[2].totalGold).toBe(500 + 5 * (380 + 3 * 3));
+    expect(tl.frames[5].players[2]['damageStats.totalDamageTaken']).toBe(5 * 280);
+    const kill = tl.events.find((e) => e.type === 'CHAMPION_KILL')!;
+    expect(kill).toMatchObject({ t: 355_000, killerId: 3, victimId: 8, assistingParticipantIds: [1, 2], 'position.x': 7000 });
+    expect(kill).not.toHaveProperty('victimDamageReceived');
     // Adres başına hiçbir 2 dakikalık pencerede 100'ü geçmedi (sahte sunucu zaten 429 verirdi); %90 payı da aşılmadı.
     for (const host of [...routeHosts, 'tr1', 'kr']) {
       const ts = riot.calls.filter((c) => c.host === host).map((c) => c.t);
@@ -80,15 +111,17 @@ describe('dünya maçları tarayıcısı', () => {
       }
       expect(worst, host).toBeLessThanOrEqual(91);
     }
-    expect(count(db, 'SELECT COUNT(*) AS n FROM matches')).toBe(riot.downloads.size);
-    expect(count(db, 'SELECT COUNT(*) AS n FROM participants')).toBe(riot.downloads.size * 10);
+    // Yama sınırı için indirilen eski maçlar saklanmaz
+    const stored = riot.downloads.size - riot.oldDownloads();
+    expect(count(db, 'SELECT COUNT(*) AS n FROM matches')).toBe(stored);
+    expect(count(db, 'SELECT COUNT(*) AS n FROM participants')).toBe(stored * 10);
     // Oyuncu listeleri her sunucuda baştan sona çekildi
     expect(perRoute.every((x) => x.crawled === x.platforms)).toBe(true);
     expect(count(db, 'SELECT COUNT(*) AS n FROM players')).toBe([...riot.players.values()].reduce((a, l) => a + l.length, 0));
     // Maçların kademesi oyuncu listesiyle eşleştirildi (sahte dünyada herkes Zümrüt+). Oyuncu listesi daha
     // tamamlanmadan inen ilk maçlarda bazı oyuncular henüz bilinmiyor; maç listesini veren oyuncu her zaman bilinir.
     expect(count(db, 'SELECT COUNT(*) AS n FROM matches WHERE elo_known = 0')).toBe(0);
-    expect(count(db, 'SELECT COUNT(*) AS n FROM matches WHERE elo_known = 10')).toBeGreaterThan(riot.downloads.size * 0.98);
+    expect(count(db, 'SELECT COUNT(*) AS n FROM matches WHERE elo_known = 10')).toBeGreaterThan(stored * 0.98);
     const st = r.scanner.status();
     expect(st.state).toBe('running');
     expect(st.matchWireBytes).toBeGreaterThan(0);
@@ -149,7 +182,7 @@ describe('dünya maçları tarayıcısı', () => {
   it('kapatıp açınca kaldığı yerden devam eder', async () => {
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'raphael-scan-')), 'matches.db');
     const clock = new VirtualClock();
-    const riot = new FakeRiot(clock);
+    const riot = new FakeRiot(clock, { matchesPerPlatform: 2000 });
     const a = rig({ clock, riot, db: new ScanDb(file) });
     await clock.advance(20 * MIN);
     await a.scanner.stop();
@@ -157,13 +190,23 @@ describe('dünya maçları tarayıcısı', () => {
     const firstDownloads = riot.downloads.size;
     const leagueCalls = riot.calls.filter((c) => c.path.includes('/league/')).length;
     expect(firstDownloads).toBeGreaterThan(1000);
+    const probesBefore = riot.oldDownloads();
+    const peek = new ScanDb(file);
+    const knownBounds = new Set(peek.patchBounds().filter((x) => x.old_num !== null).map((x) => x.platform));
+    peek.close();
+    expect(knownBounds.size).toBeGreaterThan(10);
 
     await clock.advance(1 * MIN);
     const b = rig({ clock, riot, db: new ScanDb(file) });
     await clock.advance(20 * MIN);
     expect(Math.max(...riot.downloads.values())).toBe(1); // ilk çalışmada inen hiçbir maç yeniden inmedi
+    expect(Math.max(...riot.timelines.values())).toBe(1);
+    // Sınırı bilinen sunucularda yama başlangıcı ikili aramayla yeniden aranmadı; yalnız sınıra yakın birkaç eski maç daha indi.
+    const probed = b.logs.filter((l) => l.includes('sonrasında başlamış')).map((l) => l.split(' ')[1].replace(':', ''));
+    expect(probed.filter((pl) => knownBounds.has(pl))).toEqual([]);
+    expect(riot.oldDownloads() - probesBefore).toBeLessThan(30);
     expect(riot.downloads.size).toBeGreaterThan(firstDownloads + 1000);
-    expect(count(b.db, 'SELECT COUNT(*) AS n FROM matches')).toBe(riot.downloads.size);
+    expect(count(b.db, 'SELECT COUNT(*) AS n FROM matches')).toBe(riot.downloads.size - riot.oldDownloads());
     // Biten oyuncu listeleri 2 gün dolmadan yeniden çekilmez
     const leagueCalls2 = riot.calls.filter((c) => c.path.includes('/league/')).length - leagueCalls;
     expect(leagueCalls2).toBeLessThan(leagueCalls);
@@ -239,7 +282,7 @@ describe('dünya maçları tarayıcısı', () => {
 
   it('Riot bütün bölgeleri ortak sayarsa ölçüm bunu gösterir', async () => {
     const clock = new VirtualClock();
-    const riot = new FakeRiot(clock, { playersPerPlatform: 60, matchesPerPlatform: 150 });
+    const riot = new FakeRiot(clock, { playersPerPlatform: 60, matchesPerPlatform: 600 });
     riot.shared = true;
     riot.limits = [
       { limit: 500, seconds: 1 },
@@ -263,25 +306,100 @@ describe('dünya maçları tarayıcısı', () => {
     expect(r.scanner.status().state).toBe('off');
   }, 60_000);
 
-  it('disk sınırına gelince eski yamayı özetler; yalnız en yeni yama kalınca durur', async () => {
+  it('yeni yama gelince ona geçer: eski yamanın kuyruktaki maçlarını indirmez', async () => {
     const clock = new VirtualClock();
-    const riot = new FakeRiot(clock, { platforms: ['kr', 'jp1'], versions: ['16.2.1.1', '16.3.1.1'] });
+    const riot = new FakeRiot(clock, { platforms: ['kr', 'jp1'], matchesPerPlatform: 2000 });
     const r = rig({ clock, riot, settings: { routes: ['asia'] } });
     await clock.advance(15 * MIN);
+    expect(r.scanner.currentPatch()).toBe('16.23');
+    riot.release('16.24.1.1');
+    for (const pl of ['kr', 'jp1']) riot.addMatches(pl, 300, clock.now(), clock.now() + 60 * MIN);
+    await clock.advance(30 * MIN);
+    makePlayersDue(r.db); // 12-24 saat sonraki yeniden bakışlar
+    const before = new Set(riot.downloads.keys());
+    await clock.advance(40 * MIN);
+    expect(r.scanner.currentPatch()).toBe('16.24');
+    expect(r.logs.some((l) => l.includes('Yeni yama 16.24'))).toBe(true);
+    const fresh = [...riot.downloads.keys()].filter((id) => !before.has(id));
+    const newPatch = fresh.filter((id) => riot.matches.get(id)!.version === '16.24.1.1');
+    expect(newPatch.length).toBeGreaterThan(200);
+    // Yeni yamadan sonra eski yamadan indirilen yalnız sınırdaki birkaç maç (kuyruktakiler numarasından atlandı)
+    const lastNew = Math.min(...newPatch.map((id) => parseMatchId(id)!.num));
+    const oldAfter = fresh.filter((id) => riot.matches.get(id)!.version !== '16.24.1.1' && parseMatchId(id)!.num < lastNew);
+    expect(oldAfter.length).toBeLessThan(40);
+    expect(count(r.db, "SELECT COUNT(*) AS n FROM skipped WHERE reason = 'eski-yama'")).toBeGreaterThan(0);
+    expect(r.scanner.status().currentPatch?.patch).toBe('16.24');
+    expect(riot.limited).toBe(0);
+  }, 60_000);
+
+  it('disk sınırına gelince eski yamayı özetler; yalnız güncel yama kalınca durur', async () => {
+    const clock = new VirtualClock();
+    const riot = new FakeRiot(clock, { platforms: ['kr', 'jp1'] });
+    const r = rig({ clock, riot, settings: { routes: ['asia'] } });
+    await clock.advance(15 * MIN);
+    riot.release('16.24.1.1');
+    for (const pl of ['kr', 'jp1']) riot.addMatches(pl, 200, clock.now(), clock.now() + 30 * MIN);
+    await clock.advance(30 * MIN);
+    makePlayersDue(r.db);
+    await clock.advance(20 * MIN);
+    expect(r.db.patchCounts().map((p) => p.patch)).toEqual(['16.24', '16.23']);
+    const timelinesBefore = count(r.db, 'SELECT COUNT(*) AS n FROM timelines');
     const size = r.db.sizeBytes();
     // Sınırı mevcut boyutun biraz altına çek (testte GB yerine birkaç yüz KB)
     r.scanner.configure({ key: riot.key, settings: { ...DEFAULT_SCANNER_SETTINGS, routes: ['asia'], diskLimitGb: (size * 0.9) / 1024 ** 3 } });
-    expect(r.db.summarizedPatches()).toEqual(['16.2']);
-    expect(r.db.patchCounts().map((p) => p.patch)).toEqual(['16.3']);
+    expect(r.db.summarizedPatches()).toEqual(['16.23']);
+    expect(r.db.patchCounts().map((p) => p.patch)).toEqual(['16.24']);
     expect(count(r.db, 'SELECT COUNT(*) AS n FROM summary_champions')).toBeGreaterThan(0);
-    // 16.2 maçı yeniden inerse saklanmaz
-    const st = r.scanner.status();
-    expect(st.summarizedPatches).toEqual(['16.2']);
+    // Özetlenen yamanın timeline'ları da silindi
+    expect(count(r.db, 'SELECT COUNT(*) AS n FROM timelines')).toBeLessThan(timelinesBefore);
+    expect(count(r.db, 'SELECT COUNT(*) AS n FROM timelines t LEFT JOIN matches m ON m.id = t.match WHERE m.id IS NULL')).toBe(0);
+    expect(r.scanner.status().summarizedPatches).toEqual(['16.23']);
     // Şimdi sınırı çok küçült: silinecek eski yama yok, tarama durur
     r.scanner.configure({ key: riot.key, settings: { ...DEFAULT_SCANNER_SETTINGS, routes: ['asia'], diskLimitGb: 1000 / 1024 ** 3 } });
     expect(r.scanner.status().state).toBe('disk-full');
     const t = clock.now();
     await clock.advance(3 * MIN);
     expect(riot.calls.filter((c) => c.t > t)).toHaveLength(0);
+  }, 60_000);
+
+  it('diskte 5 GB\'tan az yer kalınca durur, yer açılınca devam eder', async () => {
+    let free = 100 * 1024 ** 3;
+    const r = rig({ deps: { freeBytes: () => free } });
+    await r.clock.advance(2 * MIN);
+    expect(r.scanner.status().diskFreeBytes).toBe(free);
+    free = 4 * 1024 ** 3;
+    await r.clock.advance(2 * MIN); // disk dakikada bir denetlenir
+    expect(r.scanner.status().state).toBe('disk-full');
+    expect(r.scanner.status().message).toContain("5 GB'tan az");
+    const t = r.clock.now();
+    await r.clock.advance(2 * MIN);
+    expect(r.riot.calls.filter((c) => c.t > t + 10_000)).toHaveLength(0);
+    free = 50 * 1024 ** 3;
+    await r.clock.advance(2 * MIN);
+    expect(r.scanner.status().state).toBe('running');
+  }, 60_000);
+
+  it('bu yamada oynanan maçı örneklemden doğru tahmin eder; hızı ve kalan süreyi verir', async () => {
+    const clock = new VirtualClock();
+    const riot = new FakeRiot(clock, { platforms: ['kr'], playersPerPlatform: 150, matchesPerPlatform: 2000 });
+    const r = rig({ clock, riot, settings: { routes: ['asia'] } });
+    await clock.advance(30 * MIN);
+    let rs = r.scanner.status().routes.find((x) => x.id === 'asia')!;
+    expect(rs.downloadPerDay).toBeUndefined(); // bir saat dolmadan hız söylenmez
+    await clock.advance(150 * MIN);
+    const st = r.scanner.status();
+    rs = st.routes.find((x) => x.id === 'asia')!;
+    const truth = riot.currentPatchMatches('kr');
+    expect(rs.estimate, 'tahmin').toBeDefined();
+    expect(Math.abs(rs.estimate!.played - truth) / truth).toBeLessThan(0.15);
+    expect(rs.estimate!.partial).toBe(false); // jp1'de oyuncu yok
+    const truthPerDay = truth / ((clock.now() - riot.patchStarts.get('kr')!) / 86_400_000);
+    expect(Math.abs(rs.estimate!.perDay - truthPerDay) / truthPerDay).toBeLessThan(0.15);
+    // Bu küçük dünyada yamanın bütün maçları indi
+    expect(rs.patchMatches).toBe(truth);
+    expect(rs.downloadPerDay).toBeDefined();
+    // Yamanın başlangıcı: gerçek başlangıçtan en fazla 12 saat önce
+    expect(st.currentPatch!.since!).toBeLessThanOrEqual(riot.patchStarts.get('kr')!);
+    expect(riot.patchStarts.get('kr')! - st.currentPatch!.since!).toBeLessThan(12 * 3600_000);
   }, 60_000);
 });
