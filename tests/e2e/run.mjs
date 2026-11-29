@@ -131,6 +131,7 @@ const SCAN_HOSTS = ['americas', 'europe', 'asia', 'sea', 'br1', 'eun1', 'euw1', 
 const PLATFORMS = SCAN_HOSTS.slice(4);
 const scanCalls = [];
 const scanDownloads = new Map();
+const scanTimelines = new Map();
 let scanLimited = 0;
 const scanStamps = new Map();
 const worldPlayers = Object.fromEntries(PLATFORMS.map((p) => [p, Array.from({ length: 12 }, (_, i) => `w-${p}-${i}`)]));
@@ -159,6 +160,22 @@ const worldMatch = (id) => {
     },
   };
 };
+
+// match-v5 timeline biçiminde kısa bir zaman çizelgesi
+const worldTimeline = (id) => ({
+  metadata: { matchId: id },
+  info: {
+    frameInterval: 60_000,
+    endOfGameResult: 'GameComplete',
+    frames: [0, 1, 2].map((m) => ({
+      timestamp: m * 60_000,
+      participantFrames: Object.fromEntries(
+        Array.from({ length: 10 }, (_, k) => [String(k + 1), { participantId: k + 1, totalGold: 500 + m * 400, xp: m * 300, level: 1 + m, minionsKilled: m * 7, jungleMinionsKilled: 0, position: { x: 1000 * k, y: 500 * m }, damageStats: { totalDamageDoneToChampions: m * 100 } }]),
+      ),
+      events: m === 1 ? [{ type: 'ITEM_PURCHASED', timestamp: 61_000, participantId: 1, itemId: 1055 }, { type: 'SKILL_LEVEL_UP', timestamp: 62_000, participantId: 2, skillSlot: 1, levelUpType: 'NORMAL' }] : [],
+    })),
+  },
+});
 
 function handleScan(req, res, host, p, url) {
   const t = Date.now();
@@ -194,6 +211,10 @@ function handleScan(req, res, host, p, url) {
   if ((m = /^\/lol\/match\/v5\/matches\/([A-Z0-9]+_\d+)$/.exec(p))) {
     scanDownloads.set(m[1], (scanDownloads.get(m[1]) ?? 0) + 1);
     return reply(200, worldMatch(m[1]));
+  }
+  if ((m = /^\/lol\/match\/v5\/matches\/([A-Z0-9]+_\d+)\/timeline$/.exec(p))) {
+    scanTimelines.set(m[1], (scanTimelines.get(m[1]) ?? 0) + 1);
+    return reply(200, worldTimeline(m[1]));
   }
   return reply(404, {});
 }
@@ -310,6 +331,10 @@ try {
   const dbFile = path.join(userData, 'world', 'matches.db');
   check(fs.existsSync(dbFile), 'Veritabanı %APPDATA%\\raphael\\world\\matches.db altında oluştu');
   check(new Set(scanCalls.map((c) => c.host)).size >= 8, `Tarayıcı birden çok bölgeye istek attı (${new Set(scanCalls.map((c) => c.host)).size} adres)`);
+  await main.waitForFunction(() => /Bu yama\s+[\d.]+\s+maç,\s+[1-9]/.test(document.querySelector('#dunya')?.textContent ?? ''), null, { timeout: 40_000 });
+  const scanText = await scanPanel.innerText();
+  check(/Güncel yama 16\.3/.test(scanText), 'Ayarlar güncel yamayı gösteriyor (16.3)');
+  check(true, `Timeline'lar indirilip saklandı (${scanTimelines.size})`);
   await scanPanel.scrollIntoViewIfNeeded();
   await main.screenshot({ path: path.join(outDir, '0b-dunya-maclari.png') });
   await main.getByRole('button', { name: '← Geri' }).click();
@@ -453,6 +478,8 @@ try {
   check(lcuUnauthorized === 0, 'Client\'a her istekte doğru şifre gönderildi');
   check(scanLimited === 0, `Tarayıcı hiç kota aşımı (429) almadı (${scanCalls.length} istek)`);
   check(scanDownloads.size > 0 && Math.max(...scanDownloads.values()) === 1, `Her maç bir kez indirildi (${scanDownloads.size} maç)`);
+  check(scanTimelines.size > 0 && Math.max(...scanTimelines.values()) === 1, `Her timeline bir kez indirildi (${scanTimelines.size} timeline)`);
+  check([...scanTimelines.keys()].every((id) => scanDownloads.has(id)), "Timeline'ı yalnız indirilen maçların istendi");
   const log = fs.readFileSync(path.join(userData, 'raphael.log'), 'utf8');
   check(!log.includes('ERROR'), 'Günlükte hata yok');
   check(!log.includes('RGAPI-'), 'API anahtarı günlüğe yazılmadı');

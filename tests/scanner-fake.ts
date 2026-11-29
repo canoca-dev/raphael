@@ -131,6 +131,63 @@ export function fakeMatchJson(o: {
   };
 }
 
+/** match-v5 timeline biçiminde kısa bir zaman çizelgesi (10 dakikalık kareler, birkaç olay türü). */
+export function fakeTimelineJson(id: string, minutes = 10) {
+  const frames = [];
+  for (let m = 0; m <= minutes; m++) {
+    const participantFrames: Record<string, unknown> = {};
+    for (let p = 1; p <= 10; p++) {
+      participantFrames[String(p)] = {
+        participantId: p,
+        totalGold: 500 + m * (380 + p * 3),
+        currentGold: (m * 97 + p * 13) % 1300,
+        xp: m * (420 + p),
+        level: Math.min(18, 1 + Math.floor(m / 1.5)),
+        minionsKilled: m * (p % 5 === 1 ? 1 : 7),
+        jungleMinionsKilled: p % 5 === 1 ? m * 5 : 0,
+        position: { x: 1000 + p * 900 + m * 7, y: 14000 - p * 900 - m * 5 },
+        timeEnemySpentControlled: m * p,
+        goldPerSecond: 0,
+        championStats: { abilityPower: m * 3, armor: 30 + m, health: 600 + m * 90 },
+        damageStats: {
+          totalDamageDoneToChampions: m * 300 + p,
+          physicalDamageDoneToChampions: m * 200,
+          magicDamageDoneToChampions: m * 90,
+          trueDamageDoneToChampions: m * 10 + p,
+          totalDamageTaken: m * 280,
+        },
+      };
+    }
+    const events: Record<string, unknown>[] = [];
+    if (m === 0) for (let p = 1; p <= 10; p++) events.push({ type: 'ITEM_PURCHASED', timestamp: 1000 + p * 100, participantId: p, itemId: 1055 });
+    if (m > 0) {
+      events.push({ type: 'SKILL_LEVEL_UP', timestamp: m * 60_000 - 5000, participantId: (m % 10) + 1, skillSlot: (m % 4) + 1, levelUpType: 'NORMAL' });
+      events.push({ type: 'WARD_PLACED', timestamp: m * 60_000 - 3000, creatorId: (m % 10) + 1, wardType: 'YELLOW_TRINKET' });
+    }
+    if (m === 6) {
+      events.push({
+        type: 'CHAMPION_KILL',
+        timestamp: 355_000,
+        killerId: 3,
+        victimId: 8,
+        assistingParticipantIds: [2, 1],
+        bounty: 300,
+        shutdownBounty: 0,
+        killStreakLength: 0,
+        position: { x: 7000, y: 7100 },
+        victimDamageReceived: [{ basic: false, magicDamage: 400, name: 'Ahri', participantId: 3, physicalDamage: 0, spellName: 'x', spellSlot: 0, trueDamage: 0, type: 'OTHER' }],
+      });
+      events.push({ type: 'CHAMPION_SPECIAL_KILL', timestamp: 355_000, killerId: 3, killType: 'KILL_FIRST_BLOOD', position: { x: 7000, y: 7100 } });
+    }
+    if (m === minutes) events.push({ type: 'GAME_END', timestamp: m * 60_000, gameId: Number(id.split('_')[1]), realTimestamp: 1, winningTeam: 100 });
+    frames.push({ timestamp: m * 60_000, participantFrames, events });
+  }
+  return {
+    metadata: { dataVersion: '2', matchId: id, participants: [] },
+    info: { endOfGameResult: 'GameComplete', frameInterval: 60_000, gameId: Number(id.split('_')[1]), participants: [], frames },
+  };
+}
+
 interface FakePlayer {
   puuid: string;
   tier: string;
@@ -148,6 +205,7 @@ export class FakeRiot {
   key = 'RGAPI-11111111-2222-3333-4444-555555555555';
   calls: { host: string; path: string; t: number; status: number }[] = [];
   downloads = new Map<string, number>();
+  timelines = new Map<string, number>();
   limited = 0;
   /** Gerçek sınır. Başlıkta da bu bildirilir. */
   limits = [
@@ -164,41 +222,98 @@ export class FakeRiot {
   matches = new Map<string, { platform: string; raw: string[]; start: number; version: string }>();
   byPlayer = new Map<string, string[]>(); // ham kimlik -> maçlar (yeniden eskiye)
   pageSize = 50;
+  /** Sunucu başına güncel yamanın başladığı an (ms). Sunucular birkaç saat arayla yama alır. */
+  patchStarts = new Map<string, number>();
+  oldVersion: string;
+  newVersion: string;
+  private nextNum = new Map<string, number>();
+  private rnd: () => number;
 
+  /**
+   * Maçlar son `days` günde düzgün dağılır; numaralar başlangıç sırasıyla artar (Riot'taki gibi).
+   * `patchAgoDays` gün önce yeni yama gelmiştir: öncesi oldVersion, sonrası newVersion.
+   */
   constructor(
     private clock: Clock,
-    opts: { playersPerPlatform?: number; matchesPerPlatform?: number; platforms?: string[]; versions?: string[]; seed?: number } = {},
+    opts: {
+      playersPerPlatform?: number;
+      matchesPerPlatform?: number;
+      platforms?: string[];
+      days?: number;
+      patchAgoDays?: number;
+      oldVersion?: string;
+      newVersion?: string;
+      seed?: number;
+    } = {},
   ) {
-    const rnd = seeded(opts.seed ?? 7);
+    this.rnd = seeded(opts.seed ?? 7);
     const platforms = opts.platforms ?? ROUTES.flatMap((r) => r.platforms.map((p) => p.id));
     const nPlayers = opts.playersPerPlatform ?? 120;
-    const nMatches = opts.matchesPerPlatform ?? 300;
+    const nMatches = opts.matchesPerPlatform ?? 600;
+    const days = opts.days ?? 10;
+    this.oldVersion = opts.oldVersion ?? '16.22.734.1234';
+    this.newVersion = opts.newVersion ?? '16.23.735.5678';
     const now = clock.now();
-    for (const pl of platforms) {
+    platforms.forEach((pl, i) => {
       const list: FakePlayer[] = [];
-      for (let i = 0; i < nPlayers; i++) {
+      for (let k = 0; k < nPlayers; k++) {
         // Kabaca: %2 Şampiyonluk/BÜ/Ustalık, %28 Elmas, %70 Zümrüt
-        const r = i / nPlayers;
+        const r = k / nPlayers;
         const tier = r < 0.005 ? 'CHALLENGER' : r < 0.01 ? 'GRANDMASTER' : r < 0.02 ? 'MASTER' : r < 0.3 ? 'DIAMOND' : 'EMERALD';
-        list.push({ puuid: `${pl}-${i}`, tier, rank: ['I', 'II', 'III', 'IV'][i % 4], lp: i % 100 });
+        list.push({ puuid: `${pl}-${k}`, tier, rank: ['I', 'II', 'III', 'IV'][k % 4], lp: k % 100 });
       }
       this.players.set(pl, list);
-      for (let k = 0; k < nMatches; k++) {
-        const id = `${pl.toUpperCase()}_${100000 + k}`;
-        const picks = new Set<number>();
-        while (picks.size < 10) picks.add(Math.floor(rnd() * nPlayers));
-        const raw = [...picks].map((i) => list[i].puuid);
-        const start = now - Math.floor(rnd() * 2 * 86_400_000); // son iki gün
-        const versions = opts.versions ?? ['16.3.734.1234'];
-        this.matches.set(id, { platform: pl.toUpperCase(), raw, start, version: versions[k % versions.length] });
-        for (const p of raw) {
-          const arr = this.byPlayer.get(p) ?? [];
-          arr.push(id);
-          this.byPlayer.set(p, arr);
-        }
+      this.patchStarts.set(pl, now - (opts.patchAgoDays ?? 4) * 86_400_000 + i * 3600_000);
+      this.addMatches(pl, nMatches, now - days * 86_400_000, now);
+    });
+  }
+
+  /** Sunucuya [from, to) aralığında başlayan maçlar ekler; sürüm, sunucunun yama başlangıcına göre. */
+  addMatches(pl: string, count: number, from: number, to: number, version?: string) {
+    const list = this.players.get(pl)!;
+    const starts = Array.from({ length: count }, () => from + Math.floor(this.rnd() * (to - from))).sort((a, b) => a - b);
+    let num = this.nextNum.get(pl) ?? 1_000_000;
+    for (const start of starts) {
+      const id = `${pl.toUpperCase()}_${num++}`;
+      const picks = new Set<number>();
+      while (picks.size < 10) picks.add(Math.floor(this.rnd() * list.length));
+      const raw = [...picks].map((i) => list[i].puuid);
+      this.matches.set(id, { platform: pl.toUpperCase(), raw, start, version: version ?? (start >= this.patchStarts.get(pl)! ? this.newVersion : this.oldVersion) });
+      for (const p of raw) {
+        const arr = this.byPlayer.get(p) ?? [];
+        arr.unshift(id);
+        this.byPlayer.set(p, arr);
       }
     }
-    for (const arr of this.byPlayer.values()) arr.sort((a, b) => this.matches.get(b)!.start - this.matches.get(a)!.start);
+    this.nextNum.set(pl, num);
+    for (const raw of new Set(starts.length ? [...this.byPlayer.keys()].filter((k) => k.startsWith(`${pl}-`)) : [])) {
+      this.byPlayer.get(raw)!.sort((a, b) => this.matches.get(b)!.start - this.matches.get(a)!.start);
+    }
+  }
+
+  /** Bütün sunuculara yeni yama gelir: bundan sonra başlayan maçlar bu sürümle. */
+  release(version: string) {
+    this.oldVersion = this.newVersion;
+    this.newVersion = version;
+    for (const pl of this.players.keys()) this.patchStarts.set(pl, this.clock.now());
+  }
+
+  /** Güncel yamada (sunucunun yama başından beri) oynanmış maç sayısı. */
+  currentPatchMatches(pl: string) {
+    const since = this.patchStarts.get(pl)!;
+    let n = 0;
+    for (const m of this.matches.values()) if (m.platform === pl.toUpperCase() && m.start >= since && m.start <= this.clock.now()) n++;
+    return n;
+  }
+
+  /** İndirilen maçlardan eski yamadan olanlar (yama sınırını bulmak için indirilmiş olabilir). */
+  oldDownloads(pl?: string) {
+    let n = 0;
+    for (const id of this.downloads.keys()) {
+      const m = this.matches.get(id)!;
+      if ((!pl || m.platform === pl.toUpperCase()) && m.start < this.patchStarts.get(m.platform.toLowerCase())!) n++;
+    }
+    return n;
   }
 
   /** Riot'un proje başına şifrelemesi gibi: ham kimliği bu projeye göre "şifreler". */
@@ -270,8 +385,17 @@ export class FakeRiot {
       if (!raw) return this.respond(400, { status: { message: 'Bad Request - Exception decrypting', status_code: 400 } }, rate);
       const startTime = Number(u.searchParams.get('startTime') ?? 0) * 1000;
       const count = Number(u.searchParams.get('count') ?? 20);
-      const ids = (this.byPlayer.get(raw) ?? []).filter((id) => this.matches.get(id)!.start >= startTime).slice(0, count);
+      const offset = Number(u.searchParams.get('start') ?? 0);
+      const ids = (this.byPlayer.get(raw) ?? [])
+        .filter((id) => this.matches.get(id)!.start >= startTime && this.matches.get(id)!.start <= t)
+        .slice(offset, offset + count);
       return this.respond(200, ids, rate);
+    }
+    if ((m = /^\/lol\/match\/v5\/matches\/([A-Z0-9]+_\d+)\/timeline$/.exec(p))) {
+      const id = m[1];
+      if (!this.matches.has(id)) return this.respond(404, { status: { message: 'Data not found' } }, rate);
+      this.timelines.set(id, (this.timelines.get(id) ?? 0) + 1);
+      return this.respond(200, fakeTimelineJson(id), rate);
     }
     if ((m = /^\/lol\/match\/v5\/matches\/([A-Z0-9]+_\d+)$/.exec(p))) {
       const id = m[1];

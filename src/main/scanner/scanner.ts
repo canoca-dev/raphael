@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   DEFAULT_SCANNER_SETTINGS,
+  MIN_FREE_DISK_GB,
   ROUTES,
   routeOfPlatform,
   type RouteId,
@@ -10,18 +11,23 @@ import {
   type ScannerSettings,
   type ScannerStatus,
 } from '../../shared/scanner';
-import type { ScanDb } from './db';
-import { extractMatch, tierScore } from './extract';
+import type { DuePlayer, PatchBound, ScanDb } from './db';
+import { comparePatch, extractMatch, tierScore } from './extract';
 import type { HttpGet, HttpResponse } from './http';
 import { describeLimits, HostBudget, parseCountHeader, parseRateHeader } from './ratelimit';
+import { encodeTimeline, type Dict } from './timeline';
 
 // Dünya maçları tarayıcısı. Electron'dan bağımsızdır: arka plan işleminde (worker.ts) çalışır,
 // testlerde sahte saat ve sahte Riot sunucusuyla çalıştırılır.
 //
-// Her bölgesel yönlendirme (europe, americas, asia, sea) için bir döngü: kuyrukta maç varsa indirir,
-// kuyruk azalınca sıradaki Zümrüt+ oyuncunun son maç kimliklerini çeker. Her sunucu (euw1, kr...)
-// için ayrı bir döngü de oyuncu listesini (league-v4) çeker; sunucuların kotası ayrı olduğu için
-// bu, maç indirme kotasından bir şey eksiltmez.
+// Her bölgesel yönlendirme (europe, americas, asia, sea) için bir döngü: önce zaman çizelgesi eksik maçları
+// tamamlar, sonra kuyruktaki maçları indirir, kuyruk azalınca sıradaki Zümrüt+ oyuncunun güncel yamadaki maç
+// kimliklerini çeker. Her sunucu (euw1, kr...) için ayrı bir döngü de oyuncu listesini (league-v4) çeker;
+// sunucuların kotası ayrı olduğu için bu, maç indirme kotasından bir şey eksiltmez.
+//
+// Yalnız güncel yamanın maçları indirilir. Yamanın başladığı an sunucu başına veriden bulunur: maç numaraları
+// sunucuda zamanla artar, bir oyuncunun maç listesinde yama sınırı birkaç maç indirilerek ikili aramayla bulunur
+// (probe). Sonra sınırın altındaki numaralar hiç indirilmez.
 
 export interface Clock {
   now(): number;
@@ -43,7 +49,13 @@ const IN_GAME = new Set(['GameStart', 'InProgress', 'Reconnect']);
 
 const RANKED_QUEUE = 'RANKED_SOLO_5x5';
 const QUEUE_LOW = 100; // kuyruk bunun altına inince yeni maç kimlikleri çekilir
-const MATCH_WINDOW_SEC = 3 * 86_400; // bir oyuncunun en fazla son 3 günlük maçlarına bakılır
+const MAX_PATCH_WINDOW_SEC = 21 * 86_400; // bir yama en fazla ~3 hafta sürer (yıl sonu); daha eskisine bakılmaz
+const IDS_PAGE = 100;
+const MAX_ID_PAGES = 5; // bir oyuncunun yamadaki en fazla 500 maçı
+const TIMELINE_TRIES = 3;
+const ESTIMATE_MIN_PLAYERS = 30; // tahmin için en az bu kadar oyuncunun eksiksiz sayımı
+const ESTIMATE_MIN_MATCHES = 50;
+const RATE_WINDOW_MS = 3600_000;
 const RECHECK_SEC = 12 * 3600; // aynı oyuncuya en erken 12 saat sonra yeniden bakılır
 const RECHECK_JITTER_SEC = 12 * 3600;
 const CRAWL_EVERY_SEC = 48 * 3600; // oyuncu listeleri 2 günde bir yenilenir
@@ -71,7 +83,15 @@ export function dayKey(ms: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-const MATCH_ID = /^([A-Z0-9]+)_\d+$/;
+const MATCH_ID = /^([A-Z0-9]+)_(\d+)$/;
+
+/** EUW1_7123456789 -> { platform: 'euw1', num: 7123456789 } */
+export function parseMatchId(id: string): { platform: string; num: number } | undefined {
+  const m = MATCH_ID.exec(id);
+  if (!m) return undefined;
+  const num = Number(m[2]);
+  return Number.isSafeInteger(num) ? { platform: m[1].toLowerCase(), num } : undefined;
+}
 
 export interface ScannerDeps {
   db: ScanDb;
@@ -87,7 +107,11 @@ export interface ScannerDeps {
   onKeyRejected?: () => void;
   debugDir?: string;
   dbPath?: string;
+  /** Veritabanının bulunduğu diskteki boş yer (bayt). */
+  freeBytes?: () => number | undefined;
 }
+
+type Estimate = NonNullable<RouteStatus['estimate']>;
 
 class Stopped extends Error {}
 
@@ -129,7 +153,17 @@ export class Scanner {
   private running = false;
   private loops: Promise<void>[] = [];
   private waker: Waker;
-  private diskFull = false;
+  private diskFull: false | 'limit' | 'free' = false;
+  private diskFree?: number;
+  private startedAt = 0;
+  private bounds = new Map<string, PatchBound>();
+  private dictIds = new Map<string, number>();
+  private dictStrs = new Map<number, string>();
+  private timelineFails = new Map<number, number>();
+  private recent = new Map<RouteId, number[]>();
+  private patchCounts = new Map<string, { matches: number; timelines: number }>(); // sunucu -> güncel yamada
+  private estimates = new Map<RouteId, Estimate>();
+  private dumpedTimeline = false;
   private work = new Map<RouteId, 'running' | 'waiting'>();
   private lastError = new Map<RouteId, string>();
   private badPuuid = 0;
@@ -144,6 +178,20 @@ export class Scanner {
   private limitedLoggedAt = new Map<string, number>();
   private warnedNoPuuid = false;
   private dumped = false;
+
+  /** Zaman çizelgelerindeki anahtar ve yazıların veritabanındaki sözlüğü. */
+  private dict: Dict = {
+    id: (s) => {
+      let v = this.dictIds.get(s);
+      if (v === undefined) {
+        v = this.db.dictAdd(s);
+        this.dictIds.set(s, v);
+        this.dictStrs.set(v, s);
+      }
+      return v;
+    },
+    str: (id) => this.dictStrs.get(id),
+  };
   private lastStatus = '';
   private lastStatusAt = 0;
 
@@ -182,6 +230,16 @@ export class Scanner {
   start() {
     if (this.running) return;
     this.running = true;
+    this.startedAt = this.clock.now();
+    for (const d of this.db.dictEntries()) {
+      this.dictIds.set(d.s, d.id);
+      this.dictStrs.set(d.id, d.s);
+    }
+    for (const b of this.db.patchBounds()) this.bounds.set(b.platform, b);
+    for (const pl of this.db.crawledPlatforms()) {
+      // Eski veritabanı: oyuncu listesinin ilk tamamlandığı an kayıtlı değilse son tamamlanma kullanılır.
+      if (!this.db.getMeta(`crawl_done:${pl}`)) this.db.setMeta(`crawl_done:${pl}`, String(this.db.crawlState(pl).done_at ?? this.sec()));
+    }
     this.summarizedRefresh();
     this.refreshCounts();
     this.checkDisk();
@@ -334,6 +392,82 @@ export class Scanner {
     return { verdict, samples, appLimit };
   }
 
+  // ---- Güncel yama ----
+
+  /** Bütün sunucularda görülen en yeni yama. */
+  currentPatch(): string | undefined {
+    let best: string | undefined;
+    for (const b of this.bounds.values()) if (!best || comparePatch(b.patch, best) > 0) best = b.patch;
+    return best;
+  }
+
+  /** Güncel yamanın bu sunucuda başladığı ana alt sınır (sn): bu andan önce başlayan maçlar eski yamadandır. */
+  private patchStart(platform: string): number | undefined {
+    const b = this.bounds.get(platform);
+    if (!b || b.old_num === null) return undefined;
+    return b.old_at ?? (b.first_at !== null ? b.first_at - 86_400 : undefined);
+  }
+
+  private needsProbe(platform: string) {
+    const b = this.bounds.get(platform);
+    return !b || b.old_num === null;
+  }
+
+  /** Maç numarasından: kesin eski yama, kesin güncel yama ya da bilinmiyor. */
+  private classify(matchId: string): 'old' | 'current' | undefined {
+    const id = parseMatchId(matchId);
+    const b = id && this.bounds.get(id.platform);
+    if (!id || !b) return undefined;
+    if (b.old_num !== null && id.num <= b.old_num) return 'old';
+    if (id.num >= b.first_num) return 'current';
+    return undefined;
+  }
+
+  /** İndirilen maçın yamasını sunucunun sınırına işler. */
+  private notePatch(matchId: string, patch: string, startSec: number | null): 'current' | 'old' {
+    const id = parseMatchId(matchId);
+    if (!id) return 'current';
+    const b = this.bounds.get(id.platform);
+    let next: PatchBound | undefined;
+    let result: 'current' | 'old' = 'current';
+    if (!b) {
+      next = { platform: id.platform, patch, first_num: id.num, first_at: startSec, last_num: id.num, last_at: startSec, old_num: null, old_at: null };
+    } else {
+      const c = comparePatch(patch, b.patch);
+      if (c > 0) {
+        // Bu sunucuya yeni yama geldi: önceki yamanın son görülen maçı eskinin sınırı olur.
+        next = {
+          platform: id.platform,
+          patch,
+          first_num: id.num,
+          first_at: startSec,
+          last_num: id.num,
+          last_at: startSec,
+          old_num: Math.min(b.last_num, id.num - 1),
+          old_at: b.last_at,
+        };
+        this.log('info', `Yeni yama ${patch} (${id.platform}); bu sunucuda ${b.patch} maçları artık indirilmeyecek`);
+      } else if (c === 0) {
+        if (id.num < b.first_num) next = { ...b, first_num: id.num, first_at: startSec };
+        else if (id.num > b.last_num) next = { ...b, last_num: id.num, last_at: startSec };
+      } else {
+        result = 'old';
+        if (b.old_num === null || id.num > b.old_num) next = { ...b, old_num: id.num, old_at: startSec };
+      }
+    }
+    if (next) {
+      this.bounds.set(id.platform, next);
+      this.db.savePatchBound(next);
+    }
+    return result;
+  }
+
+  /** Bu bölgenin sunucularında güncel sayılan yamalar (yama günü sunucular birkaç saat ayrı olabilir). */
+  private routePatches(route: RouteId): string[] {
+    const r = ROUTES.find((x) => x.id === route)!;
+    return [...new Set(r.platforms.map((p) => this.bounds.get(p.id)?.patch).filter((x): x is string => !!x))];
+  }
+
   // ---- Maç indirme döngüsü (bölge başına) ----
 
   private async routeLoop(route: RouteId) {
@@ -345,18 +479,23 @@ export class Scanner {
           continue;
         }
         const nowSec = this.sec();
-        const queued = this.db.nextQueued(route);
-        const player = this.db.queueSize(route) < QUEUE_LOW ? this.db.duePlayer(route, nowSec) : undefined;
-        if (!queued && !player) {
+        const patches = this.routePatches(route);
+        const missing = patches.length ? this.db.nextMissingTimeline(route, patches) : undefined;
+        const queued = missing ? undefined : this.db.nextQueued(route);
+        const player = !missing && this.db.queueSize(route) < QUEUE_LOW ? this.db.duePlayer(route, nowSec) : undefined;
+        if (!missing && !queued && !player) {
           this.work.set(route, 'waiting');
           await this.waker.wait(IDLE_WAIT_MS);
           continue;
         }
         this.work.set(route, 'running');
-        if (player) {
-          if (await this.waitTurn(route, 'match-ids', () => this.routeActive(route))) await this.fetchIds(route, player.puuid, player.checked_at);
+        if (missing) {
+          if (await this.waitTurn(route, 'timeline', () => this.routeActive(route))) await this.fetchTimeline(route, missing);
+        } else if (player) {
+          if (await this.waitTurn(route, 'match-ids', () => this.routeActive(route))) await this.fetchIds(route, player);
         } else if (queued) {
-          if (await this.waitTurn(route, 'match', () => this.routeActive(route))) await this.download(route, queued.match_id);
+          if (this.classify(queued.match_id) === 'old') this.db.skip(queued.match_id, 'eski-yama', nowSec);
+          else if (await this.waitTurn(route, 'match', () => this.routeActive(route))) await this.download(route, queued.match_id);
         }
       } catch (e) {
         if (e instanceof Stopped || !this.running) return;
@@ -367,25 +506,65 @@ export class Scanner {
     }
   }
 
-  private async fetchIds(route: RouteId, puuid: string, checkedAt: number | null) {
+  /**
+   * Oyuncunun güncel yamadaki maç kimliklerini çeker. Bu yamada ilk bakışta yama başından beri (eksiksiz
+   * sayılırsa oynanan maç tahmininin örneklemine girer), sonraki bakışlarda son bakıştan beri.
+   */
+  private async fetchIds(route: RouteId, player: DuePlayer) {
     const nowSec = this.sec();
-    const startTime = Math.max(checkedAt ?? 0, nowSec - MATCH_WINDOW_SEC);
-    const res = await this.call(
-      route,
-      `/lol/match/v5/matches/by-puuid/${encodeURIComponent(puuid)}/ids?startTime=${startTime}&queue=420&type=ranked&start=0&count=100`,
-      'match-ids',
-      route,
-    );
-    if (res.status === 200) {
+    const pl = player.platform;
+    const start = this.patchStart(pl);
+    const floor = nowSec - MAX_PATCH_WINDOW_SEC;
+    const firstLook = player.checked_at === null || start === undefined || player.checked_at < start;
+    const since = Math.max(floor, firstLook ? (start ?? floor) : player.checked_at!);
+    const ids: string[] = [];
+    let complete = false;
+    for (let page = 0; page < MAX_ID_PAGES; page++) {
+      if (page > 0 && !(await this.waitTurn(route, 'match-ids', () => this.routeActive(route)))) break;
+      const res = await this.call(
+        route,
+        `/lol/match/v5/matches/by-puuid/${encodeURIComponent(player.puuid)}/ids?startTime=${since}&queue=420&type=ranked&start=${page * IDS_PAGE}&count=${IDS_PAGE}`,
+        'match-ids',
+        route,
+      );
+      if (res.status !== 200) {
+        if (page === 0) return this.idsFailed(route, player.puuid, res.status, nowSec);
+        break;
+      }
       const body = parseJson(res.body);
-      const ids = Array.isArray(body)
-        ? body.filter((x): x is string => typeof x === 'string' && MATCH_ID.test(x) && routeOfPlatform(MATCH_ID.exec(x)![1]) === route)
-        : [];
-      this.db.enqueue(ids, route, nowSec);
-      this.db.markChecked(puuid, nowSec, nowSec + RECHECK_SEC + Math.floor(this.random() * RECHECK_JITTER_SEC));
-      this.badPuuid = 0;
-      this.lastError.delete(route);
-    } else if (res.status === 400) {
+      const list = Array.isArray(body) ? body : [];
+      ids.push(...list.filter((x): x is string => typeof x === 'string' && routeOfPlatform(parseMatchId(x)?.platform ?? '') === route));
+      if (list.length < IDS_PAGE) {
+        complete = true;
+        break;
+      }
+      // Yama başlangıcı bilinmiyorken eski sayfaları çekmeye gerek yok: sınır ilk sayfada aranır.
+      if (start === undefined) break;
+    }
+    this.badPuuid = 0;
+    this.lastError.delete(route);
+    if (this.needsProbe(pl) && ids.length) await this.probe(route, pl, ids);
+    this.db.enqueue(
+      ids.filter((id) => this.classify(id) !== 'old'),
+      route,
+      nowSec,
+    );
+    this.db.markChecked(player.puuid, nowSec, nowSec + RECHECK_SEC + Math.floor(this.random() * RECHECK_JITTER_SEC));
+
+    // Örneklem: yama başından beri eksiksiz sayılan maçları (oynamadıysa 0).
+    const b = this.bounds.get(pl);
+    const patchSince = this.patchStart(pl);
+    if (firstLook && complete && b && patchSince !== undefined && since <= patchSince) {
+      const games = ids.filter((id) => {
+        const m = parseMatchId(id);
+        return m && m.platform === pl && (b.old_num === null || m.num > b.old_num);
+      }).length;
+      this.db.addSample(b.patch, player.puuid, pl, games, patchSince, nowSec);
+    }
+  }
+
+  private idsFailed(route: RouteId, puuid: string, status: number, nowSec: number) {
+    if (status === 400) {
       // Bu puuid bu anahtarla çözülemiyor. Birkaç kez üst üste olursa anahtar başka bir Riot projesine
       // ait demektir (ör. günlük anahtardan kalıcı anahtara geçildi): puuid'ler projeye göre şifreli.
       this.db.deletePlayer(puuid);
@@ -396,42 +575,138 @@ export class Scanner {
         this.log('warn', 'Oyuncu kimlikleri bu anahtarla çözülemiyor (anahtar başka bir Riot projesine ait); oyuncu listesi baştan çekilecek');
         this.waker.wake();
       }
-    } else if (res.status === 404) {
+    } else if (status === 404) {
       this.db.markChecked(puuid, nowSec, nowSec + RECHECK_SEC + Math.floor(this.random() * RECHECK_JITTER_SEC));
-    } else if (res.status !== 429 && res.status !== 401 && res.status !== 403) {
+    } else if (status !== 429 && status !== 401 && status !== 403) {
       this.db.postponePlayer(puuid, nowSec + 600);
-      this.lastError.set(route, res.status ? `Riot hata verdi (${res.status})` : "Riot'a ulaşılamadı");
+      this.lastError.set(route, status ? `Riot hata verdi (${status})` : "Riot'a ulaşılamadı");
     }
   }
 
-  private async download(route: RouteId, matchId: string) {
+  /**
+   * Sunucuda güncel yamanın başlangıcı henüz bilinmiyorken, oyuncunun (yeniden eskiye sıralı) maç listesinde
+   * yama sınırını ikili aramayla bulur. En fazla ~8 maç indirilir; güncel yamadan olanlar zaten saklanır.
+   */
+  private async probe(route: RouteId, platform: string, ids: string[]) {
+    const mine = ids.filter((id) => parseMatchId(id)?.platform === platform);
+    if (!mine.length) return;
+    const state = async (i: number): Promise<'current' | 'old' | undefined> => {
+      const known = this.classify(mine[i]);
+      if (known) return known;
+      if (!(await this.waitTurn(route, 'match', () => this.routeActive(route)))) return undefined;
+      const r = await this.download(route, mine[i]);
+      return r === 'current' || r === 'old' ? r : undefined;
+    };
+    let lo = 0;
+    let hi = mine.length - 1;
+    if ((await state(lo)) !== 'current' || hi === 0) return; // en yeni maçı bile eski yamadan ya da indirilemedi
+    if ((await state(hi)) !== 'old') return; // listenin tamamı güncel yamadan: sınır daha eskide
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      const st = await state(mid);
+      if (st === undefined) return;
+      if (st === 'current') lo = mid;
+      else hi = mid;
+    }
+    const b = this.bounds.get(platform);
+    if (b?.old_at) this.log('info', `${platform}: ${b.patch} yaması ${new Date(b.old_at * 1000).toISOString().slice(0, 16).replace('T', ' ')} (UTC) sonrasında başlamış`);
+  }
+
+  private async download(route: RouteId, matchId: string): Promise<'current' | 'old' | 'skip' | 'error'> {
     const res = await this.call(route, `/lol/match/v5/matches/${encodeURIComponent(matchId)}`, 'match', route);
     const nowSec = this.sec();
     if (res.status === 200) {
       const raw = parseJson(res.body);
       if (raw === undefined) {
         this.db.requeue(matchId, nowSec);
-        return;
+        return 'error';
       }
       this.dumpFirst(raw);
+      this.lastError.delete(route);
       const ex = extractMatch(raw, (puuid) => this.db.playerTier(puuid));
       if (!ex.ok) {
         this.db.skip(matchId, ex.reason, nowSec);
-      } else if (this.counts.summarized.includes(ex.match.patch)) {
+        return 'skip';
+      }
+      if (this.notePatch(ex.match.matchId, ex.match.patch, ex.match.startedAt) === 'old') {
+        this.db.skip(matchId, 'eski-yama', nowSec);
+        return 'old';
+      }
+      if (this.counts.summarized.includes(ex.match.patch)) {
         this.db.skip(matchId, 'ozetlenmis-yama', nowSec);
-      } else if (this.db.insertMatch(ex.match, ex.participants, ex.bans, { wireBytes: res.wireBytes, rawBytes: res.body.length, nowSec })) {
+        return 'skip';
+      }
+      const row = this.db.insertMatch(ex.match, ex.participants, ex.bans, { wireBytes: res.wireBytes, rawBytes: res.body.length, nowSec });
+      if (row !== undefined) {
         this.db.addDaily(dayKey(this.clock.now()), route, { matches: 1, match_wire_bytes: res.wireBytes, match_raw_bytes: res.body.length });
         this.counts.matches.set(route, (this.counts.matches.get(route) ?? 0) + 1);
         const p = this.counts.patches.find((x) => x.patch === ex.match.patch);
         if (p) p.matches++;
-        else this.counts.patches = [...this.counts.patches, { patch: ex.match.patch, matches: 1 }];
+        else this.counts.patches = [{ patch: ex.match.patch, matches: 1 }, ...this.counts.patches].sort((a, b) => comparePatch(b.patch, a.patch));
+        const pl = ex.match.platform.toLowerCase();
+        const pc = this.patchCounts.get(pl) ?? { matches: 0, timelines: 0 };
+        this.patchCounts.set(pl, { ...pc, matches: pc.matches + 1 });
+        const rec = this.recent.get(route) ?? [];
+        rec.push(this.clock.now());
+        this.recent.set(route, rec);
       }
-      this.lastError.delete(route);
-    } else if (res.status === 404) {
+      return 'current';
+    }
+    if (res.status === 404) {
       this.db.skip(matchId, '404', nowSec);
-    } else if (res.status !== 429 && res.status !== 401 && res.status !== 403) {
+      return 'skip';
+    }
+    if (res.status !== 429 && res.status !== 401 && res.status !== 403) {
       this.db.requeue(matchId, nowSec);
       this.lastError.set(route, res.status ? `Riot hata verdi (${res.status})` : "Riot'a ulaşılamadı");
+    }
+    return 'error';
+  }
+
+  private async fetchTimeline(route: RouteId, m: { id: number; match_id: string }) {
+    const res = await this.call(route, `/lol/match/v5/matches/${encodeURIComponent(m.match_id)}/timeline`, 'timeline', route);
+    if (res.status === 200) {
+      const raw = parseJson(res.body);
+      this.dumpTimeline(raw);
+      const enc = raw === undefined ? undefined : encodeTimeline(raw, this.dict);
+      if (enc?.ok) {
+        this.db.saveTimeline(m.id, enc.data);
+        this.db.addDaily(dayKey(this.clock.now()), route, {
+          timelines: 1,
+          timeline_wire_bytes: res.wireBytes,
+          timeline_raw_bytes: res.body.length,
+          timeline_stored_bytes: enc.data.length,
+        });
+        const pl = parseMatchId(m.match_id)?.platform;
+        const pc = pl && this.patchCounts.get(pl);
+        if (pl && pc) this.patchCounts.set(pl, { ...pc, timelines: pc.timelines + 1 });
+      } else {
+        this.db.saveTimeline(m.id, null);
+        this.log('warn', `Zaman çizelgesi okunamadı (${m.match_id}): ${enc && !enc.ok ? enc.reason : 'bozuk yanıt'}`);
+      }
+      this.timelineFails.delete(m.id);
+      this.lastError.delete(route);
+    } else if (res.status === 404) {
+      this.db.saveTimeline(m.id, null);
+    } else if (res.status !== 429 && res.status !== 401 && res.status !== 403) {
+      const n = (this.timelineFails.get(m.id) ?? 0) + 1;
+      this.timelineFails.set(m.id, n);
+      if (n >= TIMELINE_TRIES) {
+        this.timelineFails.delete(m.id);
+        this.db.saveTimeline(m.id, null);
+      }
+      this.lastError.set(route, res.status ? `Riot hata verdi (${res.status})` : "Riot'a ulaşılamadı");
+    }
+  }
+
+  private dumpTimeline(raw: unknown) {
+    if (this.dumpedTimeline || !this.deps.debugDir || raw === undefined) return;
+    this.dumpedTimeline = true;
+    try {
+      fs.mkdirSync(this.deps.debugDir, { recursive: true });
+      fs.writeFileSync(path.join(this.deps.debugDir, 'world-timeline.json'), JSON.stringify(raw));
+    } catch {
+      // önemsiz
     }
   }
 
@@ -515,6 +790,7 @@ export class Scanner {
     if (next.step >= LEAGUE_STEPS.length) {
       const pruned = this.db.prunePlayers(platform, cur.cycle_started);
       this.db.saveCrawl({ platform, cycle_started: null, step: 0, page: 1, done_at: nowSec });
+      if (!this.db.getMeta(`crawl_done:${platform}`)) this.db.setMeta(`crawl_done:${platform}`, String(nowSec));
       this.refreshCounts();
       this.log('info', `Oyuncu listesi tamam (${platform}): ${this.db.playerCounts().get(route) ?? 0} oyuncu bölgede${pruned ? `, ${pruned} eski kayıt silindi` : ''}`);
     } else {
@@ -553,11 +829,19 @@ export class Scanner {
     }
   }
 
-  /** Disk sınırı aşıldıysa en eski yamayı özetleyip ham satırlarını siler. En yeni yama hiç silinmez. */
+  /**
+   * Disk sınırı aşıldıysa ya da diskte az yer kaldıysa en eski yamayı özetleyip ham satırlarını siler.
+   * En yeni yama hiç silinmez.
+   */
   checkDisk() {
     const limit = this.settings.diskLimitGb * 1024 ** 3;
+    const minFree = MIN_FREE_DISK_GB * 1024 ** 3;
+    const lowFree = () => {
+      this.diskFree = this.deps.freeBytes?.();
+      return this.diskFree !== undefined && this.diskFree < minFree;
+    };
     let size = this.db.sizeBytes();
-    for (let guard = 0; size > limit && guard < 20; guard++) {
+    for (let guard = 0; (size > limit || lowFree()) && guard < 20; guard++) {
       const patches = this.db.patchCounts();
       if (patches.length <= 1) break;
       const oldest = patches[patches.length - 1].patch;
@@ -568,10 +852,13 @@ export class Scanner {
       this.summarizedRefresh();
       this.refreshCounts();
     }
-    const full = size > limit;
+    const full = size > limit ? 'limit' : lowFree() ? 'free' : false;
     if (full !== this.diskFull) {
       this.diskFull = full;
-      this.log(full ? 'warn' : 'info', full ? 'Disk sınırı doldu; tarama duruyor' : 'Disk sınırının altında; tarama devam ediyor');
+      this.log(
+        full ? 'warn' : 'info',
+        full === 'limit' ? 'Disk sınırı doldu; tarama duruyor' : full === 'free' ? `Diskte ${MIN_FREE_DISK_GB} GB'tan az yer kaldı; tarama duruyor` : 'Disk sınırının altında; tarama devam ediyor',
+      );
       this.waker.wake();
     }
   }
@@ -585,6 +872,65 @@ export class Scanner {
     this.counts.players = this.db.playerCounts();
     this.counts.patches = this.db.patchCounts();
     this.counts.crawled = this.db.crawledPlatforms();
+    this.refreshEstimates();
+  }
+
+  /**
+   * Güncel yamada oynanan maç tahmini, sunucu başına:
+   *   oyuncu başına saniyede maç = örneklenen oyuncuların yama başından beri maçları / toplam süreleri
+   *   oyuncuların oynadığı maç (oyuncu x maç) = bu oran x listedeki oyuncu x yamanın süresi
+   *   farklı maç = bu x ortalama(1 / maçtaki Zümrüt+ oyuncu sayısı)
+   * Maçlar oyuncular üzerinden bulunduğundan bir maçın bulunma olasılığı içindeki Zümrüt+ oyuncu sayısıyla
+   * orantılıdır; indirilen maçlarda 1/k'nın ortalaması tam da oyuncu x maç sayısını maç sayısına çevirir.
+   */
+  private refreshEstimates() {
+    const nowSec = this.sec();
+    const patches = [...new Set([...this.bounds.values()].map((b) => b.patch))];
+    this.patchCounts = new Map();
+    const perPlatform = new Map<string, { played: number; perDay: number; sample: number }>();
+    const players = this.db.playerCountsByPlatform();
+    for (const patch of patches) {
+      const platforms = [...this.bounds.values()].filter((b) => b.patch === patch).map((b) => b.platform);
+      const counts = this.db.patchMatchCounts(patch);
+      for (const pl of platforms) this.patchCounts.set(pl, counts.get(pl) ?? { matches: 0, timelines: 0 });
+      const samples = new Map(this.db.sampleStats(patch).map((x) => [x.platform, x]));
+      const since = new Map<string, number>();
+      for (const pl of platforms) {
+        const done = Number(this.db.getMeta(`crawl_done:${pl}`));
+        if (done) since.set(pl, done);
+      }
+      const inv = this.db.inverseKnown(patch, since);
+      for (const pl of platforms) {
+        const start = this.patchStart(pl);
+        const s = samples.get(pl);
+        const k = inv.get(pl);
+        const n = players.get(pl) ?? 0;
+        if (start === undefined || !s || s.players < ESTIMATE_MIN_PLAYERS || s.exposure <= 0 || !k || k.n < ESTIMATE_MIN_MATCHES || !n) continue;
+        const rate = s.games / s.exposure; // oyuncu başına saniyede maç
+        perPlatform.set(pl, { played: rate * n * Math.max(0, nowSec - start) * k.mean, perDay: rate * n * 86_400 * k.mean, sample: s.players });
+      }
+    }
+    this.estimates = new Map();
+    for (const r of ROUTES) {
+      const withPlayers = r.platforms.filter((p) => (players.get(p.id) ?? 0) > 0);
+      const est = withPlayers.map((p) => perPlatform.get(p.id)).filter((x): x is { played: number; perDay: number; sample: number } => !!x);
+      if (!est.length) continue;
+      this.estimates.set(r.id, {
+        played: Math.round(est.reduce((a, x) => a + x.played, 0)),
+        perDay: Math.round(est.reduce((a, x) => a + x.perDay, 0)),
+        sample: est.reduce((a, x) => a + x.sample, 0),
+        partial: est.length < withPlayers.length,
+      });
+    }
+  }
+
+  /** Son bir saatte indirilen maçın günlük karşılığı; tarayıcı bir saattir çalışmıyorsa yok. */
+  private downloadPerDay(route: RouteId): number | undefined {
+    const now = this.clock.now();
+    const rec = (this.recent.get(route) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+    this.recent.set(route, rec);
+    if (now - this.startedAt < RATE_WINDOW_MS) return undefined;
+    return rec.length * Math.round(86_400_000 / RATE_WINDOW_MS);
   }
 
   // ---- Durum ----
@@ -612,12 +958,24 @@ export class Scanner {
         platforms: r.platforms.length,
         limitedToday: d?.limited ?? 0,
         lastError: this.lastError.get(r.id),
+        patchMatches: r.platforms.reduce((a, p) => a + (this.patchCounts.get(p.id)?.matches ?? 0), 0),
+        patchTimelines: r.platforms.reduce((a, p) => a + (this.patchCounts.get(p.id)?.timelines ?? 0), 0),
+        estimate: this.estimates.get(r.id),
+        downloadPerDay: this.downloadPerDay(r.id),
       };
     });
     const all = [...daily.values()];
     const todayMatches = all.reduce((a, d) => a + d.matches, 0);
     const matchWire = all.reduce((a, d) => a + d.match_wire_bytes, 0);
     const matchRaw = all.reduce((a, d) => a + d.match_raw_bytes, 0);
+    const todayTimelines = all.reduce((a, d) => a + d.timelines, 0);
+    const tlAvg = (k: 'timeline_wire_bytes' | 'timeline_raw_bytes' | 'timeline_stored_bytes') =>
+      todayTimelines ? Math.round(all.reduce((a, d) => a + d[k], 0) / todayTimelines) : undefined;
+    const cur = this.currentPatch();
+    const starts = [...this.bounds.values()]
+      .filter((b) => b.patch === cur)
+      .map((b) => this.patchStart(b.platform) ?? b.first_at)
+      .filter((x): x is number => x !== null && x !== undefined);
     const { state, message } = this.overall(routes);
     return {
       state,
@@ -633,6 +991,12 @@ export class Scanner {
       summarizedPatches: this.counts.summarized,
       matchWireBytes: todayMatches ? Math.round(matchWire / todayMatches) : undefined,
       matchRawBytes: todayMatches ? Math.round(matchRaw / todayMatches) : undefined,
+      todayTimelines,
+      timelineWireBytes: tlAvg('timeline_wire_bytes'),
+      timelineRawBytes: tlAvg('timeline_raw_bytes'),
+      timelineStoredBytes: tlAvg('timeline_stored_bytes'),
+      currentPatch: cur ? { patch: cur, since: starts.length ? Math.min(...starts) * 1000 : undefined } : undefined,
+      diskFreeBytes: this.diskFree,
       quota: this.quotaVerdict(),
       dbPath: this.deps.dbPath,
       updatedAt: now,
@@ -644,8 +1008,11 @@ export class Scanner {
     if (!s.enabled) return { state: 'off', message: 'Tarama kapalı.' };
     if (!this.key || this.keyState === 'none') return { state: 'no-key', message: 'Riot API anahtarı girilince başlar.' };
     if (this.keyState === 'invalid') return { state: 'key-invalid', message: 'Riot anahtarı reddetti (süresi dolmuş olabilir). Yeni anahtar girilince kaldığı yerden devam eder.' };
-    if (this.diskFull) {
-      return { state: 'disk-full', message: 'Disk sınırı doldu ve en yeni yamadan başka silinecek veri yok. Sınırı artırırsan devam eder.' };
+    if (this.diskFull === 'limit') {
+      return { state: 'disk-full', message: 'Disk sınırı doldu ve güncel yamadan başka silinecek veri yok. Sınırı artırırsan devam eder.' };
+    }
+    if (this.diskFull === 'free') {
+      return { state: 'disk-full', message: `Diskte ${MIN_FREE_DISK_GB} GB'tan az boş yer kaldı. Yer açılınca kendiliğinden devam eder.` };
     }
     const enabled = routes.filter((r) => r.enabled);
     if (!enabled.length) return { state: 'off', message: 'Hiç bölge seçili değil.' };
