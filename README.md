@@ -17,7 +17,7 @@ Yalnızca Riot'un açtığı API'leri **okur**: LoL client'ının yerel API'si (
 3. Bitti. Bundan sonra:
    - Windows açılınca Raphael arka planda başlar (saatin yanındaki simge). Şampiyon seçimi başlayınca pencere kendiliğinden öne gelir.
    - Pencereyi kapatınca arka planda çalışmaya devam eder. Tamamen kapatmak için simgeye sağ tıklayıp **Çıkış**.
-   - Yeni sürümler kendiliğinden iner; üstte **Yeniden başlat ve kur** çıkınca basman yeter.
+   - Yeni sürümler kendiliğinden gelir: Raphael saatte bir GitHub'a bakar, yenisini arka planda indirir ve oyunda, sırada ya da şampiyon seçiminde değilken birkaç saniyeliğine kapanıp yeni sürümle açılır. Hemen bakmak için **Ayarlar** > **Güncelleme** > **Güncellemeleri denetle** (ya da saatin yanındaki simgeye sağ tıkla). Kendiliğinden kurmayı aynı yerden kapatabilirsin; o zaman üstte çıkan **Yeniden başlat ve kur**'a basman yeter.
 
 Anahtar olmadan da açılır, ama yalnızca şampiyonlar ve isimler görünür.
 
@@ -77,6 +77,7 @@ Raphael arka planda, arayüzden ayrı bir işlemde, dört bölgedeki (Avrupa, Ko
 - Üstte "Riot API anahtarının süresi dolmuş" yazıyorsa: **Riot sitesini aç** > **Regenerate API Key** > kopyala, Raphael'e dön.
 - Oyun içi pencere Ctrl + Z ile açılmıyorsa: oyun **Kenarlıksız** modda mı? Başka bir program aynı kısayolu kullanıyorsa Raphael üstte uyarır; **Ayarlar**'dan başka bir tuş seç.
 - Client bulunamıyorsa: LoL standart dışı bir klasördeyse Raphael bir kez PowerShell ile bulur ve klasörü hatırlar; bulamazsa client'ı yeniden başlat.
+- Yeni özellikleri göremiyorsan: Raphael'i `git clone` ve `npm start` ile kaynak koddan çalıştırıyorsan o kopya kendiliğinden güncellenmez. [Releases](https://github.com/canoca-dev/raphael/releases/latest) sayfasından kurulum dosyasıyla bir kez kur; anahtarın ve ayarların aynı kalır, bundan sonra yeni sürümler kendiliğinden gelir.
 
 ## Geliştirme
 
@@ -95,11 +96,11 @@ Geliştirirken anahtar istenirse proje klasöründeki `.env` dosyasına da yazı
 npm test              # birim testleri
 npm run typecheck     # tip kontrolü
 npm run build && npm run e2e   # gerçek uygulamayı sahte client, oyun ve Riot API ile uçtan uca dener (Linux'ta: xvfb-run -a npm run e2e)
-npm run preview:mock  # arayüzü tarayıcıda örnek veriyle aç (?mock=champ | loading | live | idle | nokey | expired, &overlay=1, &view=settings)
+npm run preview:mock  # arayüzü tarayıcıda örnek veriyle aç (?mock=champ | loading | live | idle | nokey | expired, &overlay=1, &view=settings, &update=latest | downloading | ready | error | unsupported)
 npm run dist          # Windows kurulum dosyası (Windows'ta), çıktı: release/
 ```
 
-**Yeni sürüm yayınlamak:** `package.json` içindeki `version`'ı artır, main'e birleştir, `v` ile başlayan etiketi gönder (ör. `git tag v0.3.0 && git push origin v0.3.0`). GitHub Actions Windows'ta test edip kurulum dosyasını Releases'a koyar; kurulu uygulamalar otomatik günceller. Her PR'da da aynı testler Windows'ta çalışır ve kurulum dosyası Actions sayfasından indirilebilir.
+**Yeni sürüm yayınlamak:** main'e birleştirmek yeter. GitHub Actions Windows'ta test edip uçtan uca dener; geçerse kurulum dosyasını yeni sürüm olarak Releases'a koyar, kurulu uygulamalar saatte bir bakıp kendiliğinden günceller. Sürüm numarası `package.json`'daki ilk iki sayı ile main'deki commit sayısıdır (ör. `0.2.14`), elle artırmak gerekmez; büyük bir değişiklikte ilk iki sayıyı `package.json`'da artır (ör. `0.3.0`). Yenilikler, önceki sürümden bu yana birleşen PR başlıklarından yazılır. İstersen `v` ile başlayan bir etiketle (ör. `git tag v0.3.0 && git push origin v0.3.0`) elle de yayımlanabilir. Her PR'da da aynı testler Windows'ta çalışır ve kurulum dosyası Actions sayfasından indirilebilir.
 
 | Klasör | İçerik |
 | --- | --- |
@@ -111,6 +112,7 @@ npm run dist          # Windows kurulum dosyası (Windows'ta), çıktı: release
 | `src/main/riot.ts`, `stats.ts` | Riot API istemcisi, hız sınırı, istatistik ve etiketler |
 | `src/main/main.ts` | Electron pencereleri, sistem tepsisi, kısayollar, anahtar ve güncelleme |
 | `src/main/settings.ts` | Ayarlar ve şifreli anahtar saklama |
+| `src/main/updater.ts` | Otomatik güncelleme: denetleme, indirme, uygun anda kurma |
 | `src/main/scanner/` | Dünya maçları tarayıcısı: arka plan işlemi (`worker.ts`), tarama (`scanner.ts`), kota (`ratelimit.ts`), veritabanı ve şema (`db.ts`), maçtan alan çıkarma (`extract.ts`) |
 | `src/renderer` | React arayüzü |
 

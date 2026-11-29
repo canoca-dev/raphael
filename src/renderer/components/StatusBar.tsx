@@ -37,11 +37,14 @@ export function Banners({ state, bridge, onOpenSettings, inSettings }: { state: 
   const key = info?.key.status;
   const items: ReactElement[] = [];
 
-  if (info?.update?.state === 'ready') {
+  if (info?.update.state === 'ready') {
     items.push(
       <div key="update" className="banner info">
-        <span>Raphael'in yeni sürümü ({info.update.version}) hazır.</span>
-        <button onClick={() => void bridge.installUpdate()}>Yeniden başlat ve kur</button>
+        <span>
+          Raphael'in yeni sürümü ({info.update.version}) indi.
+          {info.autoInstallUpdates ? ' Oyunda ya da seçimde değilken, Raphael arka plandayken kendiliğinden kurulacak.' : ''}
+        </span>
+        <button onClick={() => void bridge.installUpdate()}>{info.autoInstallUpdates ? 'Şimdi kur' : 'Yeniden başlat ve kur'}</button>
       </div>,
     );
   }

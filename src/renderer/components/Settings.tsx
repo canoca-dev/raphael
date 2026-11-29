@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { acceleratorFromEvent, DEFAULT_OVERLAY_HOTKEY, formatHotkey, hotkeyProblem, MOVE_HOTKEY } from '../../shared/hotkey';
 import { PERSONAL_KEY_DESCRIPTION, RIOT_LEGAL } from '../../shared/riot';
-import type { ActionResult, AppInfo, AppState, KeyStatus, RaphaelBridge } from '../../shared/types';
+import type { ActionResult, AppInfo, AppState, KeyStatus, RaphaelBridge, UpdateInfo } from '../../shared/types';
 import { ScannerSection } from './ScannerSettings';
 
 const KEY_STATUS: Record<KeyStatus, { text: string; cls: string }> = {
@@ -26,6 +26,7 @@ export function Settings({ state, bridge, onClose }: { state: AppState; bridge: 
       <HotkeySection info={info} state={state} bridge={bridge} />
       <StartupSection info={info} bridge={bridge} />
       <ScannerSection info={info} bridge={bridge} />
+      <UpdateSection info={info} bridge={bridge} />
       <AboutSection info={info} bridge={bridge} />
     </div>
   );
@@ -258,15 +259,123 @@ function StartupSection({ info, bridge }: { info: AppInfo; bridge: RaphaelBridge
   );
 }
 
+const time = (t?: number) => (t ? new Date(t).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }) : '');
+
+function updateStatus(u: UpdateInfo): { text: string; cls: string } {
+  switch (u.state) {
+    case 'unsupported':
+      return { text: 'Otomatik güncelleme yok', cls: 'warn' };
+    case 'idle':
+      return { text: 'Birazdan denetlenecek', cls: 'info' };
+    case 'checking':
+      return { text: 'Denetleniyor…', cls: 'info' };
+    case 'latest':
+      return { text: 'Güncel', cls: 'good' };
+    case 'downloading':
+      return { text: `Yeni sürüm ${u.version ?? ''} indiriliyor${u.percent ? ` · %${u.percent}` : '…'}`, cls: 'info' };
+    case 'ready':
+      return { text: `Yeni sürüm ${u.version ?? ''} hazır`, cls: 'good' };
+    case 'error':
+      return { text: 'Denetlenemedi', cls: 'warn' };
+  }
+}
+
+function UpdateSection({ info, bridge }: { info: AppInfo; bridge: RaphaelBridge }) {
+  const [result, setResult] = useState<ActionResult | null>(null);
+  const [busy, setBusy] = useState(false);
+  const u = info.update;
+  const status = updateStatus(u);
+  const unsupported = u.state === 'unsupported';
+  const canCheck = !unsupported && !busy && u.state !== 'checking' && u.state !== 'downloading';
+
+  return (
+    <section className="panel" id="guncelleme">
+      <h2>Güncelleme</h2>
+      <div className="row">
+        <span>Raphael {info.version}</span>
+        <span className={`pill ${status.cls}`}>{status.text}</span>
+        {u.checkedAt && (u.state === 'latest' || u.state === 'error') && <span className="muted small">Son denetim {time(u.checkedAt)}</span>}
+      </div>
+      {u.state === 'error' && u.error && <div className="result bad">{u.error}</div>}
+      {u.state === 'downloading' && (
+        <div className="progress" role="progressbar" aria-valuenow={u.percent ?? 0} aria-valuemin={0} aria-valuemax={100}>
+          <div style={{ width: `${u.percent ?? 0}%` }} />
+        </div>
+      )}
+      {(u.state === 'ready' || u.state === 'downloading') && u.notes && u.notes.length > 0 && (
+        <div className="help">
+          <b>{u.version} sürümünde yenilikler:</b>
+          <ul className="notes">
+            {u.notes.map((n, i) => (
+              <li key={i}>{n}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      <div className="row">
+        {u.state === 'ready' ? (
+          <button onClick={() => void bridge.installUpdate()}>Yeniden başlat ve kur</button>
+        ) : (
+          <button
+            disabled={!canCheck}
+            onClick={() => {
+              setBusy(true);
+              setResult(null);
+              void bridge
+                .checkForUpdates()
+                .then((r) => setResult(r.ok ? r : null))
+                .finally(() => setBusy(false));
+            }}
+          >
+            Güncellemeleri denetle
+          </button>
+        )}
+        <button className="link" onClick={() => void bridge.openReleases()}>
+          GitHub'da aç
+        </button>
+      </div>
+      <Result r={result} />
+      {unsupported ? (
+        info.packaged ? (
+          <p className="muted small">Otomatik güncelleme bu kurulumda kapatılmış.</p>
+        ) : (
+          <div className="help">
+            <p>
+              Bu kopya kaynak koddan (<code>npm start</code>) çalışıyor; bunu Raphael kendisi güncelleyemez. Kurulum dosyasıyla kurarsan yeni
+              sürümler kendiliğinden gelir:
+            </p>
+            <ol>
+              <li>
+                <b>GitHub'da aç</b>'a bas, açılan sayfanın altındaki <b>Raphael-Kurulum-x.y.z.exe</b> dosyasını indirip çalıştır.
+              </li>
+              <li>Windows "Bilgisayarınız korundu" derse <b>Ek bilgi</b> &gt; <b>Yine de çalıştır</b>. Bu uyarı yalnızca ilk kurulumda çıkar.</li>
+              <li>Anahtarın ve ayarların aynı kalır. Bu pencereyi kapatıp kurulan Raphael'i kullan.</li>
+            </ol>
+          </div>
+        )
+      ) : (
+        <>
+          <Toggle checked={info.autoInstallUpdates} onChange={(v) => void bridge.setOptions({ autoInstallUpdates: v })}>
+            Yeni sürümü kendiliğinden kur
+          </Toggle>
+          <p className="muted small">
+            Raphael saatte bir GitHub'daki son sürüme bakar, yenisi varsa arka planda indirir.{' '}
+            {info.autoInstallUpdates
+              ? 'Oyunda, sırada ya da şampiyon seçimindeyken ve sen Raphael penceresine bakarken beklenir; uygun anda Raphael birkaç saniyeliğine kapanıp yeni sürümle açılır.'
+              : 'İnen sürüm, "Yeniden başlat ve kur"a basınca ya da Raphael\'den çıkınca kurulur.'}
+          </p>
+        </>
+      )}
+    </section>
+  );
+}
+
 function AboutSection({ info, bridge }: { info: AppInfo; bridge: RaphaelBridge }) {
   return (
     <section className="panel" id="hakkinda">
       <h2>Hakkında</h2>
       <div className="row">
         <span>Raphael {info.version}</span>
-        {info.update?.state === 'downloading' && <span className="muted small">Yeni sürüm ({info.update.version}) indiriliyor…</span>}
-        {info.update?.state === 'ready' && <button onClick={() => void bridge.installUpdate()}>Güncellemeyi kur ({info.update.version})</button>}
-        {!info.packaged && <span className="muted small">Geliştirme modunda; otomatik güncelleme kurulu sürümde çalışır.</span>}
         <span className="spacer" />
         <button onClick={() => void bridge.openLog()}>Günlüğü aç</button>
       </div>
