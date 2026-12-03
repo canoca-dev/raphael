@@ -1,6 +1,6 @@
 import type { ChampionTable } from '../shared/champtable';
 import { analyzeComposition, isSummonersRift } from '../shared/composition';
-import type { AppState, ChampSelectState, GameState } from '../shared/types';
+import type { AppState, ChampSelectState, GameState, PlayerStats } from '../shared/types';
 import { buildChampSelect } from './champselect';
 import type { DDragon } from './ddragon';
 import { buildGameState, rosterFromSpectator } from './game';
@@ -38,6 +38,27 @@ const SPECTATOR_RETRY_MS = 10_000;
 const CHAMP_SELECT_POLL_MS = 500;
 const SELECT_META_MS = 5000;
 
+// İki ayrı kimlik var:
+// - Client'ın (LCU) PUUID'i: UUID biçiminde (36 karakter). Yalnız client'a sorulur.
+// - Riot API PUUID'i: anahtarın projesine göre şifreli, 78 karakter. Riot API yalnız bunu tanır;
+//   client'ınkini gönderince 400 döner. Riot ID'den (Ad#Etiket, account-v1) ya da spectator'dan gelir.
+
+/** Riot API kimliği beklenirken (ya da bulunamazken) kartın durumu. */
+function waitingStats(error?: string): PlayerStats {
+  return {
+    loading: !error,
+    recentLoading: !error,
+    error,
+    recent: [],
+    recentGames: 0,
+    recentWins: 0,
+    recentKda: 0,
+    championGames: 0,
+    championWins: 0,
+    tags: [],
+  };
+}
+
 export class Engine {
   private lcu: LcuLike | null = null;
   private riot: RiotApi | null = null;
@@ -45,7 +66,7 @@ export class Engine {
   private apiError?: string;
 
   private phase = 'None';
-  private me?: { puuid: string; riotId?: string };
+  private me?: { puuid: string; riotId?: string }; // puuid: client'ın (LCU) kimliği, Riot API'de geçmez
   private meChecked = false;
   private queueId?: number;
   private mapId?: number;
@@ -56,7 +77,9 @@ export class Engine {
   private names = new Map<string, string>(); // yalnızca açık oyuncular: puuid -> Riot ID
   private nameLookups = new Cached<string | null>(60 * 60_000, () => this.scheduleRender());
   private live?: LiveAllGameData;
-  private spectator?: { puuid: string; game: SpectatorGame | null; checkedAt: number; pending: boolean };
+  // puuid: Riot API kimliği. note: günlüğe son yazılan sonuç (aynısı her denemede yeniden yazılmaz).
+  private spectator?: { puuid: string; game: SpectatorGame | null; checkedAt: number; pending: boolean; note?: string };
+  // Riot ID (küçük harfle) -> Riot API PUUID'i. Yalnız anahtar değişince temizlenir: kimlikler anahtarın projesine göre şifreli.
   private riotIdPuuid = new Cached<string | null>(60 * 60_000, () => this.scheduleRender());
 
   private polling = false;
@@ -218,45 +241,52 @@ export class Engine {
     }
   }
 
-  private myPuuid(): string | undefined {
-    if (this.me?.puuid) return this.me.puuid;
+  /** Kendi Riot API kimliğin: önce client'taki Riot ID'nden, yoksa oyundaki Riot ID'nden bulunur. */
+  private myApiPuuid(): string | undefined {
+    const fromClient = this.me?.riotId ? this.apiPuuid(this.me.riotId) : undefined;
+    if (fromClient) return fromClient;
     const riotId = this.live ? playerRiotId(this.live.activePlayer) : '';
-    return riotId ? this.lookupRiotId(riotId) : undefined;
+    return riotId ? this.apiPuuid(riotId) : undefined;
   }
 
   private pollSpectator() {
     if (!this.inGame) {
       this.spectator = undefined;
-      this.riotIdPuuid.clear();
       return;
     }
     const riot = this.riot;
-    const puuid = this.myPuuid();
+    const puuid = this.myApiPuuid();
     if (!riot || !puuid) return;
     const cur = this.spectator;
     if (cur && cur.puuid === puuid && (cur.pending || cur.game || this.now() - cur.checkedAt < SPECTATOR_RETRY_MS)) return;
 
-    this.spectator = { puuid, game: cur?.game ?? null, checkedAt: this.now(), pending: true };
+    this.spectator = { puuid, game: cur?.game ?? null, checkedAt: this.now(), pending: true, note: cur?.note };
+    // Maç bulunana kadar 10 sn'de bir denenir; aynı sonuç günlüğe her seferinde değil, değişince yazılır.
     riot
       .activeGame(puuid)
       .then((game) => {
-        this.spectator = { puuid, game, checkedAt: this.now(), pending: false };
-        log('info', game ? `Aktif maç bulundu (${game.participants.length} oyuncu, kuyruk ${game.gameQueueConfigId})` : 'Aktif maç henüz yok');
+        const note = game ? 'bulundu' : 'yok';
+        this.spectator = { puuid, game, checkedAt: this.now(), pending: false, note };
+        if (game) log('info', `Aktif maç bulundu (${game.participants.length} oyuncu, kuyruk ${game.gameQueueConfigId})`);
+        else if (cur?.note !== note) log('info', 'Aktif maç henüz yok');
       })
       .catch((e: Error) => {
-        this.spectator = { puuid, game: null, checkedAt: this.now(), pending: false };
-        log('warn', `Aktif maç okunamadı: ${e.message}`);
+        this.spectator = { puuid, game: null, checkedAt: this.now(), pending: false, note: e.message };
+        if (cur?.note !== e.message) log('warn', `Aktif maç okunamadı: ${e.message}`);
       })
       .finally(() => this.scheduleRender());
   }
 
-  /** Spectator verisi yoksa Riot ID'den puuid bulur (yalnızca oyun sırasında, isimler açıkken). */
-  private lookupRiotId(riotId: string): string | undefined {
+  /**
+   * Riot ID'den (Ad#Etiket) Riot API kimliği (account-v1). Riot API'ye giden her oyuncu kimliği
+   * buradan ya da spectator'dan gelir; client'ın PUUID'i hiçbir zaman Riot API'ye gitmez.
+   * Hata olursa Cached 30 sn bekleyip yeniden dener; böylece API'ye yüklenmeyiz.
+   */
+  private lookupRiotId(riotId: string) {
     const riot = this.riot;
-    const [name, tag] = riotId.split('#');
+    const [name, tag] = riotId.split('#').map((s) => s?.trim());
     if (!riot || !name || !tag) return undefined;
-    // Hata olursa Cached 30 sn bekleyip yeniden dener; böylece API'ye yüklenmeyiz.
-    const entry = this.riotIdPuuid.get(riotId, async () => {
+    return this.riotIdPuuid.get(`${name}#${tag}`.toLowerCase(), async () => {
       try {
         return (await riot.accountByRiotId(name, tag)).puuid;
       } catch (e) {
@@ -264,23 +294,44 @@ export class Engine {
         throw e;
       }
     });
-    return entry.data ?? undefined;
   }
 
-  /** Yalnızca açık (gizli olmayan) oyuncuların adını client'tan sorar. */
-  private resolveName(puuid: string) {
+  private apiPuuid(riotId: string): string | undefined {
+    return this.lookupRiotId(riotId)?.data ?? undefined;
+  }
+
+  /** Yalnızca açık (gizli olmayan) oyuncuların Riot ID'sini client'tan sorar. puuid: client'ın kimliği. */
+  private resolveName(puuid: string): { riotId?: string; pending: boolean } {
+    const known = this.names.get(puuid);
+    if (known) return { riotId: known, pending: false };
     const lcu = this.lcu;
-    if (!lcu || this.names.has(puuid)) return;
+    if (!lcu) return { pending: false };
     const entry = this.nameLookups.get(puuid, async () => {
       const s = await lcu.get<LcuSummoner>(`/lol-summoner/v2/summoners/puuid/${encodeURIComponent(puuid)}`);
       return s.gameName ? `${s.gameName}#${s.tagLine ?? ''}` : null;
     });
     if (entry.data) this.names.set(puuid, entry.data);
+    return { riotId: entry.data ?? undefined, pending: entry.pending };
   }
 
-  /** Kendi maçlarına daha çok, başkalarınınkine daha az bakılır (API sınırı). */
+  /**
+   * Seçim ekranındaki açık bir oyuncunun istatistikleri: önce Riot ID'den Riot API kimliği bulunur.
+   * Kimlik beklenirken kart "yükleniyor" der; bulunamazsa nedenini yazar.
+   */
+  private statsByRiotId(riotId: string | undefined, namePending: boolean, championId: number): PlayerStats | undefined {
+    const stats = this.stats;
+    if (!stats) return undefined;
+    const account = riotId ? this.lookupRiotId(riotId) : undefined;
+    if (account?.data) return stats.get(account.data, championId || undefined, this.queueId, this.matchCount(account.data));
+    if (namePending || account?.pending) return waitingStats();
+    if (account?.error) return waitingStats(account.error);
+    if (account) return waitingStats("Riot API bu oyuncuyu Riot ID'siyle bulamadı.");
+    return undefined; // Riot ID bilinmiyor
+  }
+
+  /** Kendi maçlarına daha çok, başkalarınınkine daha az bakılır (API sınırı). puuid: Riot API kimliği. */
   private matchCount(puuid: string) {
-    return puuid === this.me?.puuid ? MY_MATCH_COUNT : OTHERS_MATCH_COUNT;
+    return puuid === this.myApiPuuid() ? MY_MATCH_COUNT : OTHERS_MATCH_COUNT;
   }
 
   scheduleRender() {
@@ -341,8 +392,8 @@ export class Engine {
       });
       for (const r of revealed) {
         const player = state.myTeam.find((p) => p.cellId === r.cellId)!;
-        if (player.label.startsWith('Takım arkadaşı') || player.label === 'Sen') this.resolveName(r.puuid);
-        if (this.stats) player.stats = this.stats.get(r.puuid, r.championId || undefined, this.queueId, this.matchCount(r.puuid));
+        const name = r.riotId ? { riotId: r.riotId, pending: false } : this.resolveName(r.puuid);
+        player.stats = this.statsByRiotId(name.riotId, name.pending, r.championId);
       }
       this.addAnalysis(state);
       champSelect = state;
@@ -350,14 +401,14 @@ export class Engine {
 
     let game: GameState | undefined;
     if (this.inGame) {
-      const roster = this.spectator?.game ? rosterFromSpectator(this.spectator.game, this.myPuuid()) : [];
+      const roster = this.spectator?.game ? rosterFromSpectator(this.spectator.game, this.myApiPuuid()) : [];
       const queueId = this.queueId ?? this.spectator?.game?.gameQueueConfigId;
       const built = buildGameState({
         roster,
         live: this.live,
         queueId,
         ddragon,
-        puuidForRiotId: (riotId) => (this.riot ? this.lookupRiotId(riotId) : undefined),
+        puuidForRiotId: (riotId) => this.apiPuuid(riotId),
       });
       if (built) {
         if (this.stats) {

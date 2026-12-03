@@ -26,7 +26,10 @@ export function isRevealed(
 
 export interface RevealedPlayer {
   cellId: number;
+  /** Client'ın (LCU) PUUID'i. Yalnız client'a sorulur; Riot API bunu tanımaz (bkz. Engine.lookupRiotId). */
   puuid: string;
+  /** Ad#Etiket, oturumdan ya da client'tan biliniyorsa. Riot API kimliği bundan bulunur. */
+  riotId?: string;
   championId: number;
 }
 
@@ -59,8 +62,9 @@ export function buildChampSelect(
     const championId = p.championId || p.championPickIntent || 0;
     let label = `Takım arkadaşı ${index + 1}`;
     if (open && p.puuid) {
-      revealed.push({ cellId: p.cellId, puuid: p.puuid, championId });
       const sessionName = p.gameName ? `${p.gameName}${p.tagLine ? '#' + p.tagLine : ''}` : undefined;
+      const riotId = p.gameName && p.tagLine ? `${p.gameName}#${p.tagLine}` : opts.names.get(p.puuid);
+      revealed.push({ cellId: p.cellId, puuid: p.puuid, riotId, championId });
       label = sessionName ?? opts.names.get(p.puuid) ?? (isMe ? 'Sen' : label);
     }
     return {

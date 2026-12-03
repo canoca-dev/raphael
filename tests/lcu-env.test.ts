@@ -18,6 +18,9 @@ describe('LCU bağlantı bilgisi', () => {
     expect(parseCommandLine('LeagueClientUx.exe --riotclient-app-port=1 --riotclient-auth-token=x')).toBeNull();
   });
 
+  // Testler gerçek diske bakmaz (exists hep false): bilgisayarda LoL kuruluysa sonuç değişirdi.
+  const noInstall = async () => false;
+
   it('client kapalıyken PowerShell sorgusunu sık sık çalıştırmaz', async () => {
     let now = 0;
     let queries = 0;
@@ -31,12 +34,37 @@ describe('LCU bağlantı bilgisi', () => {
         return null;
       },
       () => now,
+      noInstall,
     );
     await locator.find();
     now += 2000;
     await locator.find();
     expect(queries).toBe(1);
     now += 15_000;
+    await locator.find();
+    expect(queries).toBe(2);
+  });
+
+  it('kurulum klasörü biliniyorsa PowerShell sorgusunu 5 dakikada bir çalıştırır', async () => {
+    let now = 0;
+    let queries = 0;
+    const locator = new LcuLocator(
+      'E:/LoL',
+      async () => {
+        throw new Error('yok');
+      },
+      async () => {
+        queries++;
+        return null;
+      },
+      () => now,
+      async (p) => p === path.join('E:/LoL', 'LeagueClient.exe'),
+    );
+    await locator.find();
+    now += 60_000;
+    await locator.find();
+    expect(queries).toBe(1);
+    now += 5 * 60_000;
     await locator.find();
     expect(queries).toBe(2);
   });
@@ -55,6 +83,7 @@ describe('LCU bağlantı bilgisi', () => {
         return '"--remoting-auth-token=abc" "--app-port=1111" "--install-directory=E:/LoL"';
       },
       () => 0,
+      noInstall,
     );
     expect(await locator.find()).toMatchObject({ port: 1111, token: 'abc', installDir: 'E:/LoL' });
     files[path.join('E:/LoL', 'lockfile')] = 'LeagueClient:1:2222:yeni:https';
