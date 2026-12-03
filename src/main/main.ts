@@ -7,6 +7,7 @@ import {
   Menu,
   nativeImage,
   Notification,
+  powerMonitor,
   safeStorage,
   screen,
   shell,
@@ -42,6 +43,10 @@ let startHidden = process.argv.includes('--hidden');
 const HIDDEN_MARKER = 'start-hidden-after-update';
 // Güncellemeyi kendiliğinden kurmak için uygun client ekranları (sıra, seçim, oyun ve yükleme değil).
 const UPDATE_SAFE_PHASES = new Set(['None', 'Lobby', 'EndOfGame']);
+// Bu kadar süre klavye ve fare kullanılmazsa (ya da ekran kilitliyse) bilgisayarın başında değilsin sayılır:
+// tarayıcı kendi bölgende de tam hız çalışır. Başına dönünce 2 dakika orada hiç istek atmaz.
+const AWAY_AFTER_SEC = 10 * 60;
+const AWAY_CHECK_MS = 30_000;
 
 let settings: SettingsStore;
 let envConfig: Config;
@@ -267,9 +272,26 @@ function pushApp() {
   if (engine) push(engine.state);
 }
 
+/** Tarayıcıya client'ın, oyunun ve senin durumunu iletir (değişmediyse bir şey göndermez). */
+function pushScannerActivity() {
+  if (!engine) return;
+  const state = engine.state;
+  scanner?.activity({ phase: state.phase, client: state.client, inGame: engine.inGame, away: userAway() });
+}
+
+/** Bilgisayarın başında değilsin: AWAY_AFTER_SEC boyunca klavye ve fare kullanılmadı ya da ekran kilitli. */
+function userAway(): boolean {
+  try {
+    const s = powerMonitor.getSystemIdleState(AWAY_AFTER_SEC);
+    return s === 'idle' || s === 'locked';
+  } catch {
+    return false;
+  }
+}
+
 function onTransitions(state: AppState) {
   // Tarayıcı sıra, seçim ve maç sırasında kendi bölgendeki kotayı sana bırakır.
-  scanner?.activity({ phase: state.phase, client: state.client, inGame: engine.inGame });
+  pushScannerActivity();
   // Client açıldı: oynamaya başlamadan anahtarı kontrol et, süresi dolduysa hemen haber ver.
   if (state.client === 'connected' && lastClient !== 'connected') void checkActiveKey();
   if (state.phase === 'ChampSelect' && lastPhase !== 'ChampSelect') revealMainWindow();
@@ -578,7 +600,7 @@ function setScanner(patch: unknown): ActionResult {
   const cur = scannerSettings();
   const next: Partial<ScannerSettings> = { ...cur };
   if (typeof p.enabled === 'boolean') next.enabled = p.enabled;
-  if (typeof p.pauseInGame === 'boolean') next.pauseInGame = p.pauseInGame;
+  if (typeof p.pauseAllInGame === 'boolean') next.pauseAllInGame = p.pauseAllInGame;
   if (typeof p.keepAwake === 'boolean') next.keepAwake = p.keepAwake;
   if (Array.isArray(p.routes)) next.routes = p.routes.filter(isRouteId);
   if (p.diskLimitGb !== undefined) {
@@ -588,7 +610,7 @@ function setScanner(patch: unknown): ActionResult {
   }
   const normalized = normalizeScannerSettings(next);
   settings.set({ scanner: normalized });
-  log('info', `Tarayıcı ayarı: ${normalized.enabled ? 'açık' : 'kapalı'}, bölgeler ${normalized.routes.join(',') || 'yok'}, maçta dur ${normalized.pauseInGame}, uyutma ${normalized.keepAwake}, disk ${normalized.diskLimitGb} GB`);
+  log('info', `Tarayıcı ayarı: ${normalized.enabled ? 'açık' : 'kapalı'}, bölgeler ${normalized.routes.join(',') || 'yok'}, maçta hepsi dursun ${normalized.pauseAllInGame}, uyutma ${normalized.keepAwake}, disk ${normalized.diskLimitGb} GB`);
   syncScanner();
   pushApp();
   return { ok: true };
@@ -821,6 +843,7 @@ if (!app.requestSingleInstanceLock()) {
       log('warn', `Taşıma kısayolu kaydedilemedi: ${MOVE_HOTKEY}`);
     }
     setInterval(() => void checkActiveKey(), KEY_CHECK_INTERVAL_MS);
+    setInterval(pushScannerActivity, AWAY_CHECK_MS);
     void loop();
   });
 

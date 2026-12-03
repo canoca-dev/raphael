@@ -25,6 +25,24 @@ export const EMERALD_IV = tierScore('EMERALD', 'IV')!; // 20
 export const DIAMOND_IV = tierScore('DIAMOND', 'IV')!; // 24
 export const MASTER = 28;
 
+/** Analize giren maç: 10 oyuncudan en az bu kadarı bizim Zümrüt+ listemizde. */
+export const ELO_MIN_KNOWN = 4;
+
+/**
+ * Timeline (maçın dakika dakika kaydı) maçların üçte birinde indirilir (3 Aralık 2026 kararı; önceden her maçta).
+ * Timeline'sız maç başına ~1 istek, timeline'lı ~2: kotanın aynı kısmıyla daha çok maç iner.
+ */
+export const TIMELINE_EVERY = 3;
+
+/**
+ * Bu maçın timeline'ı istenir mi: analize giren (en az 4 Zümrüt+) maçlardan, kimliğinin özetine göre üçte biri.
+ * Seçim rastgele ama tekrarlanabilir: aynı maç her zaman aynı sonucu verir; maçın içeriğiyle ilgisi yoktur.
+ */
+export function wantsTimeline(matchId: string, eloKnown: number): boolean {
+  if (eloKnown < ELO_MIN_KNOWN) return false;
+  return crypto.createHash('sha256').update(matchId).digest().readUInt32BE(0) % TIMELINE_EVERY === 0;
+}
+
 /** "16.3.734.1234" -> "16.3" */
 export function patchOf(gameVersion: unknown): string | undefined {
   const m = /^(\d+)\.(\d+)/.exec(String(gameVersion ?? ''));

@@ -74,7 +74,12 @@ export function routeOfPlatform(platform: string): RouteId | undefined {
 export interface ScannerSettings {
   enabled: boolean;
   routes: RouteId[]; // taranacak bölgeler
-  pauseInGame: boolean; // maç sırasında bütün bölgelerde dur (kendi bölgen her zaman durur)
+  /**
+   * Maç sırasında bütün bölgelerde dur. Kapalıyken (varsayılan) yalnız kendi bölgen durur, diğerleri taramaya
+   * devam eder: onların kotası seninkinden ayrı. Eski adı pauseInGame idi ve varsayılanı açıktı; 3 Aralık 2026'da
+   * varsayılan kapalı oldu ve ad değişti, böylece eski kayıtlı "açık" değeri okunmuyor.
+   */
+  pauseAllInGame: boolean;
   diskLimitGb: number;
   keepAwake: boolean; // tarama sürerken Windows uykuya geçmesin (ekran yine kapanabilir)
 }
@@ -82,8 +87,9 @@ export interface ScannerSettings {
 export const DEFAULT_SCANNER_SETTINGS: ScannerSettings = {
   enabled: true,
   routes: [...ROUTE_IDS],
-  pauseInGame: true,
-  // Timeline'larla maç başına ~14 KB: tam hızla bir yama ~20 GB tutar, 40 GB'a bir yama ve fazlası sığar.
+  pauseAllInGame: false,
+  // Timeline maçların üçte birinde: maç başına ortalama ~9 KB (timeline'sız ~5, timeline'lı ~17; 3 Aralık ölçümü).
+  // Tam hızla bir yama ~25 GB; 40 GB'a bir yama ve fazlası sığar.
   diskLimitGb: 40,
   keepAwake: true,
 };
@@ -102,7 +108,7 @@ export function normalizeScannerSettings(raw: Partial<ScannerSettings> | undefin
   return {
     enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : d.enabled,
     routes,
-    pauseInGame: typeof raw?.pauseInGame === 'boolean' ? raw.pauseInGame : d.pauseInGame,
+    pauseAllInGame: typeof raw?.pauseAllInGame === 'boolean' ? raw.pauseAllInGame : d.pauseAllInGame,
     diskLimitGb: Number.isFinite(gb) ? Math.min(DISK_LIMIT_MAX_GB, Math.max(DISK_LIMIT_MIN_GB, Math.round(gb))) : d.diskLimitGb,
     keepAwake: typeof raw?.keepAwake === 'boolean' ? raw.keepAwake : d.keepAwake,
   };
@@ -128,7 +134,10 @@ export interface RouteStatus {
   enabled: boolean;
   /** running: indiriyor · paused: senin isteklerin için duruyor · waiting: oyuncu listesi ya da yeni maç bekleniyor · off */
   state: 'running' | 'paused' | 'waiting' | 'off';
-  /** Taramanın kullandığı kota payı (0-1). Kendi bölgende client açıkken düşer, seçim ve maç sırasında 0 olur. */
+  /**
+   * Taramanın kullandığı kota payı (0-1). Kendi bölgende client açıkken ve sen bilgisayarın başındayken yarıya
+   * düşer; sıra, seçim ve maç sırasında ve başına döndükten sonraki 2 dakikada 0 olur.
+   */
   share: number;
   today: number;
   total: number;
@@ -141,12 +150,15 @@ export interface RouteStatus {
   /** Güncel yamada indirilen maç ve saklanan zaman çizelgesi. */
   patchMatches: number;
   patchTimelines: number;
+  /** Güncel yamada indirilen ve analize giren maç: 10 oyuncudan en az 4'ü Zümrüt+ (ELO_MIN_KNOWN). */
+  patchEligible: number;
   /**
-   * Güncel yamada bu bölgede oynanan (en az bir Zümrüt+ oyunculu, Tek/Çift) maç tahmini.
-   * Örneklenen oyuncuların yama başından beri oynadığı maçlardan hesaplanır; yeterli veri yoksa yok.
+   * Güncel yamada bu bölgede oynanan Tek/Çift maç tahmini. played ve perDay analiz tanımıyla (en az 4 Zümrüt+
+   * oyunculu), playedAny en geniş tanımla (en az 1 Zümrüt+ oyunculu). Örneklenen oyuncuların yama başından beri
+   * oynadığı maçlardan, kademe kademe hesaplanır; yeterli veri yoksa yok.
    * partial: bölgenin bazı sunucuları için henüz tahmin yok (sayı en az bu kadar).
    */
-  estimate?: { played: number; perDay: number; sample: number; partial: boolean };
+  estimate?: { played: number; perDay: number; playedAny: number; sample: number; partial: boolean };
   /** Son bir saatin hızıyla günde indirilen maç (timeline dahil). */
   downloadPerDay?: number;
 }
@@ -191,6 +203,8 @@ export interface ScanActivity {
   phase: string; // LCU gameflow aşaması
   client: 'connected' | 'disconnected';
   inGame: boolean;
+  /** Bilgisayarın başında değilsin: bir süredir klavye ve fare kullanılmadı ya da ekran kilitli. */
+  away?: boolean;
 }
 
 /** Ana süreç -> arka plan işlemi */
@@ -232,6 +246,7 @@ export function placeholderStatus(state: ScannerState, message: string | undefin
       limitedToday: 0,
       patchMatches: 0,
       patchTimelines: 0,
+      patchEligible: 0,
     })),
     totalMatches: 0,
     todayMatches: 0,

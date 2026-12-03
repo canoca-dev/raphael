@@ -48,15 +48,17 @@ function percentOf(ratio: number): string {
 
 function pace(rs: RouteStatus): string | undefined {
   const est = rs.estimate;
-  const dl = rs.downloadPerDay;
-  if (est && dl !== undefined) {
-    const left = est.played - rs.patchMatches;
+  if (est && rs.downloadPerDay !== undefined) {
+    // Tahmin analize giren (en az 4 Zümrüt+) maçları sayıyor; indirme hızı da yalnız onlarla karşılaştırılır
+    // (indirilenlerin bu yamadaki analize giren oranıyla).
+    const dl = rs.downloadPerDay * (rs.patchMatches ? rs.patchEligible / rs.patchMatches : 1);
+    const left = est.played - rs.patchEligible;
     if (left <= 0) return 'yamanın oynanan maçlarına yetişti';
     if (dl > est.perDay) return `günde ~${approx(est.perDay)} oynanıyor, ~${approx(dl)} iniyor: kalanı ${duration(left / (dl - est.perDay))}`;
     return `günde ~${approx(est.perDay)} oynanıyor, ~${approx(dl)} iniyor (oynananın ~${percentOf(dl / Math.max(1, est.perDay))})`;
   }
   if (est) return `günde ~${approx(est.perDay)} maç oynanıyor`;
-  if (dl !== undefined) return `şu anki hızla günde ~${approx(dl)} maç`;
+  if (rs.downloadPerDay !== undefined) return `şu anki hızla günde ~${approx(rs.downloadPerDay)} maç`;
   return undefined;
 }
 
@@ -115,7 +117,7 @@ export function ScannerSection({ info, bridge }: { info: AppInfo; bridge: Raphae
               </>
             )}
           </span>
-          <span>
+          <span title="Timeline (maçın dakika dakika kaydı) analize giren maçların üçte birinde iner">
             Bu yama <b>{n(status.routes.reduce((a, r) => a + r.patchMatches, 0))}</b> maç,{' '}
             <b>{n(status.routes.reduce((a, r) => a + r.patchTimelines, 0))}</b> timeline
           </span>
@@ -127,9 +129,10 @@ export function ScannerSection({ info, bridge }: { info: AppInfo; bridge: Raphae
         <span>Dünya maçlarını tara (Zümrüt ve üstü, Tek/Çift dereceli)</span>
       </label>
       <label className="toggle">
-        <input type="checkbox" checked={settings.pauseInGame} onChange={(e) => set({ pauseInGame: e.target.checked })} />
+        <input type="checkbox" checked={settings.pauseAllInGame} onChange={(e) => set({ pauseAllInGame: e.target.checked })} />
         <span>
-          Maç sırasında bütün bölgelerde dur <span className="muted small">(kendi bölgen sıra, seçim ve maç sırasında her zaman durur)</span>
+          Maç sırasında bütün bölgelerde dur{' '}
+          <span className="muted small">(kapalıyken yalnız kendi bölgen durur; diğerlerinin kotası ayrı, taramaya devam ederler)</span>
         </span>
       </label>
       <label className="toggle">
@@ -145,7 +148,7 @@ export function ScannerSection({ info, bridge }: { info: AppInfo; bridge: Raphae
             <th>Bölge</th>
             <th>Durum</th>
             <th className="num">Bugün</th>
-            <th className="num" title="Güncel yamada indirilen maç / bu yamada oynanan tahmini maç">
+            <th className="num" title="Güncel yamada indirilen maç / bu yamada oynanan tahmini maç (en az 4 Zümrüt+ oyunculu, analize giren)">
               Bu yama
             </th>
             <th className="num">Sırada</th>
@@ -177,7 +180,7 @@ export function ScannerSection({ info, bridge }: { info: AppInfo; bridge: Raphae
                   {rs?.estimate && (
                     <div
                       className="muted small"
-                      title={`${n(rs.estimate.sample)} oyuncunun bu yamadaki maçlarından tahmin${rs.estimate.partial ? '; bazı sunucular için henüz veri yok' : ''}`}
+                      title={`En az 4 Zümrüt+ oyunculu (analize giren) maç: ${n(rs.patchEligible)} indi, bu yamada ~${approx(rs.estimate.played)} oynandı. En az 1 Zümrüt+ oyunculu: ~${approx(rs.estimate.playedAny)}. ${n(rs.estimate.sample)} oyuncunun bu yamadaki maçlarından, kademe kademe tahmin${rs.estimate.partial ? '; bazı sunucular için henüz veri yok' : ''}.`}
                     >
                       / ~{approx(rs.estimate.played)}
                       {rs.estimate.partial ? '+' : ''} oynandı
@@ -268,16 +271,22 @@ export function ScannerSection({ info, bridge }: { info: AppInfo; bridge: Raphae
 
       <div className="help">
         <p className="muted small">
-          Raphael dört bölgedeki Zümrüt ve üstü oyuncuların güncel yamada oynadığı Tek/Çift dereceli maçları, dakika dakika timeline'larıyla
-          birlikte indirir ve yalnız bu bilgisayarda saklar; seçim önerileri ve build analizi bu veriyle çalışacak. Oyuncuların adları
-          saklanmaz. Yamanın başladığı günü kendisi bulur; yeni yama gelince ona geçer. Sıra, şampiyon seçimi ve maç sırasında kendi
-          bölgendeki kota senin isteklerine kalır; client açıkken orada kotanın yarısını kullanır. Disk sınırına gelince ya da diskte 5 GB'tan
-          az yer kalınca en eski yamanın özeti tutulur, ham satırları silinir.
+          Raphael dört bölgedeki Zümrüt ve üstü oyuncuların güncel yamada oynadığı Tek/Çift dereceli maçları indirir ve yalnız bu
+          bilgisayarda saklar; analize giren maçların üçte birinde dakika dakika timeline'ı da iner. Seçim önerileri ve build analizi bu veriyle
+          çalışacak. Oyuncuların adları saklanmaz. Oyunculara rastgele sırayla, baktıklarına da oyun hızlarına göre yeniden bakar; böylece
+          örnek bütün kademeleri nüfusla orantılı kapsar. Yamanın başladığı günü kendisi bulur; yeni yama gelince ona geçer.
         </p>
         <p className="muted small">
-          "Oynandı" sayısı bir tahmindir: örneklenen oyuncuların yama başından beri oynadığı maçlardan hesaplanır ve oyuncu listesi
-          tamamlanınca görünür. Günlük anahtarla tarama 24 saatte bir durur; kalıcı (Personal) anahtarla kesintisiz çalışır. Anahtar
-          değişince oyuncu listesi bir kez baştan çekilir, çünkü Riot oyuncu kimliklerini anahtarın projesine göre şifreler.
+          Kendi bölgendeki kota önce senin isteklerine kalır: sıra, şampiyon seçimi ve maç sırasında orada hiç istek atmaz; client açıkken
+          kotanın yarısını, bilgisayarın başında değilken tamamını kullanır; başına dönünce 2 dakika bekler. Diğer bölgelerin kotası
+          seninkinden ayrı; maç sırasında da devam ederler. Disk sınırına gelince ya da diskte 5 GB'tan az yer kalınca en eski yamanın
+          özeti tutulur, ham satırları silinir.
+        </p>
+        <p className="muted small">
+          "Oynandı" sayısı bir tahmindir: en az 4 Zümrüt+ oyunculu (analize giren) maçları sayar; örneklenen oyuncuların yama başından
+          beri oynadığı maçlardan kademe kademe hesaplanır ve oyuncu listesi tamamlanınca görünür. Günlük anahtarla tarama 24 saatte bir
+          durur; kalıcı (Personal) anahtarla kesintisiz çalışır. Anahtar değişince oyuncu listesi bir kez baştan çekilir, çünkü Riot oyuncu
+          kimliklerini anahtarın projesine göre şifreler.
         </p>
       </div>
     </section>

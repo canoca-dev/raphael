@@ -232,11 +232,13 @@ export class FakeRiot {
   /**
    * Maçlar son `days` günde düzgün dağılır; numaralar başlangıç sırasıyla artar (Riot'taki gibi).
    * `patchAgoDays` gün önce yeni yama gelmiştir: öncesi oldVersion, sonrası newVersion.
+   * `lowPlayersPerPlatform`: Zümrüt altı (Platin) oyuncular; hiçbir listede yoklar ama maçlara Zümrüt+ oyuncularla karışık girerler.
    */
   constructor(
     private clock: Clock,
     opts: {
       playersPerPlatform?: number;
+      lowPlayersPerPlatform?: number;
       matchesPerPlatform?: number;
       platforms?: string[];
       days?: number;
@@ -249,6 +251,7 @@ export class FakeRiot {
     this.rnd = seeded(opts.seed ?? 7);
     const platforms = opts.platforms ?? ROUTES.flatMap((r) => r.platforms.map((p) => p.id));
     const nPlayers = opts.playersPerPlatform ?? 120;
+    const nLow = opts.lowPlayersPerPlatform ?? 0;
     const nMatches = opts.matchesPerPlatform ?? 600;
     const days = opts.days ?? 10;
     this.oldVersion = opts.oldVersion ?? '16.22.734.1234';
@@ -262,6 +265,7 @@ export class FakeRiot {
         const tier = r < 0.005 ? 'CHALLENGER' : r < 0.01 ? 'GRANDMASTER' : r < 0.02 ? 'MASTER' : r < 0.3 ? 'DIAMOND' : 'EMERALD';
         list.push({ puuid: `${pl}-${k}`, tier, rank: ['I', 'II', 'III', 'IV'][k % 4], lp: k % 100 });
       }
+      for (let k = nPlayers; k < nPlayers + nLow; k++) list.push({ puuid: `${pl}-${k}`, tier: 'PLATINUM', rank: ['I', 'II', 'III', 'IV'][k % 4], lp: k % 100 });
       this.players.set(pl, list);
       this.patchStarts.set(pl, now - (opts.patchAgoDays ?? 4) * 86_400_000 + i * 3600_000);
       this.addMatches(pl, nMatches, now - days * 86_400_000, now);
@@ -298,11 +302,19 @@ export class FakeRiot {
     for (const pl of this.players.keys()) this.patchStarts.set(pl, this.clock.now());
   }
 
-  /** Güncel yamada (sunucunun yama başından beri) oynanmış maç sayısı. */
-  currentPatchMatches(pl: string) {
+  /**
+   * Güncel yamada (sunucunun yama başından beri) oynanmış maç sayısı. minListed verilirse yalnız en az o kadar
+   * Zümrüt+ (listede olan) oyuncusu olanlar.
+   */
+  currentPatchMatches(pl: string, minListed = 0) {
     const since = this.patchStarts.get(pl)!;
+    const low = new Set(this.players.get(pl)!.filter((x) => x.tier === 'PLATINUM').map((x) => x.puuid));
     let n = 0;
-    for (const m of this.matches.values()) if (m.platform === pl.toUpperCase() && m.start >= since && m.start <= this.clock.now()) n++;
+    for (const m of this.matches.values()) {
+      if (m.platform !== pl.toUpperCase() || m.start < since || m.start > this.clock.now()) continue;
+      if (minListed && m.raw.filter((p) => !low.has(p)).length < minListed) continue;
+      n++;
+    }
     return n;
   }
 
