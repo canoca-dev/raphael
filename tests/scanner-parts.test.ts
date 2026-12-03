@@ -3,11 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { ScanDb } from '../src/main/scanner/db';
-import { comparePatch, extractMatch, patchOf, puuidHash, tierScore } from '../src/main/scanner/extract';
+import { comparePatch, extractMatch, patchOf, puuidHash, tierScore, wantsTimeline } from '../src/main/scanner/extract';
 import { describeLimits, HostBudget, parseCountHeader, parseRateHeader } from '../src/main/scanner/ratelimit';
 import { decodeTimeline, encodeTimeline, type Dict } from '../src/main/scanner/timeline';
 import { keepsAwake, normalizeScannerSettings, routeOfPlatform } from '../src/shared/scanner';
-import { fakeMatchJson, fakeTimelineJson } from './scanner-fake';
+import { fakeMatchJson, fakeTimelineJson, seeded } from './scanner-fake';
 
 const puuids = (p: string) => Array.from({ length: 10 }, (_, i) => `${p}-${i}`);
 
@@ -156,6 +156,18 @@ describe('maç verisinden alan çıkarma', () => {
     expect(ex.ok && ex.match.remake).toBe(1);
     expect(ex.ok && ex.match.route).toBe('asia');
   });
+
+  it('timeline analize giren maçların üçte birinde istenir; seçim maç kimliğinden, her seferinde aynı', () => {
+    const ids = Array.from({ length: 3000 }, (_, i) => `EUW1_${7_000_000_000 + i}`);
+    const picked = ids.filter((id) => wantsTimeline(id, 10));
+    expect(picked.length / ids.length).toBeGreaterThan(0.3);
+    expect(picked.length / ids.length).toBeLessThan(0.367);
+    expect(ids.every((id) => wantsTimeline(id, 4) === wantsTimeline(id, 10))).toBe(true); // bilinen oyuncu sayısından bağımsız
+    expect(ids.some((id) => wantsTimeline(id, 3))).toBe(false); // analize girmeyen maçta hiç
+    expect(ids.filter((id) => wantsTimeline(id, 10))).toEqual(picked); // tekrarlanabilir
+    // Ardışık maç numaralarında kümelenmez: her 30'luk dilimde birkaç seçilen var
+    for (let i = 0; i < ids.length; i += 30) expect(ids.slice(i, i + 30).filter((id) => wantsTimeline(id, 10)).length, ids[i]).toBeGreaterThan(2);
+  });
 });
 
 describe('veritabanı', () => {
@@ -201,20 +213,91 @@ describe('veritabanı', () => {
     db.upsertPlayers([{ puuid: 'a', platform: 'tr1', route: 'europe', tier: 20, lp: 5 }, { puuid: 'b', platform: 'tr1', route: 'europe', tier: 24, lp: 0 }], 1000, rnd);
     expect(db.playerTier('b')).toBe(24);
     const first = db.duePlayer('europe', 1000)!;
-    db.markChecked(first.puuid, 1000, 99_999);
+    expect(first).toMatchObject({ checked_at: null, games: 0 });
+    db.markChecked(first.puuid, 1000, 99_999, 7);
     const second = db.duePlayer('europe', 1000)!;
     expect(second.puuid).not.toBe(first.puuid);
-    db.markChecked(second.puuid, 1000, 99_999);
+    db.markChecked(second.puuid, 1000, 50_000, 2);
     expect(db.duePlayer('europe', 1000)).toBeUndefined();
-    // Yeni tur: yalnız "a" listede
+    // Yeniden bakış: zamanı gelenlerden en çok bekleyen önce; bulunan maçlar korunur
+    expect(db.duePlayer('europe', 60_000)).toEqual({ puuid: second.puuid, platform: 'tr1', checked_at: 1000, games: 2 });
+    expect(db.duePlayer('europe', 100_000)?.puuid).toBe(second.puuid);
+    db.markChecked(second.puuid, 100_000, 200_000); // 404: maç sayısı verilmedi, değişmez
+    expect(db.duePlayer('europe', 100_000)).toEqual({ puuid: first.puuid, platform: 'tr1', checked_at: 1000, games: 7 });
+    // Yeni tur: yalnız "a" listede; yeniden bakış zamanı ve maçları listeyi yenileyince silinmez
     db.upsertPlayers([{ puuid: 'a', platform: 'tr1', route: 'europe', tier: 21, lp: 50 }], 2000, rnd);
     expect(db.prunePlayers('tr1', 2000)).toBe(1);
     expect(db.playerTier('a')).toBe(21);
     expect(db.playerTier('b')).toBeUndefined();
+    expect(db.duePlayer('europe', 10_000_000)?.games).toBe(first.puuid === 'a' ? 7 : 2);
     db.saveCrawl({ platform: 'tr1', cycle_started: null, step: 0, page: 1, done_at: 2000 });
     db.resetPlayers();
     expect(db.playerCounts().size).toBe(0);
     expect(db.crawlState('tr1').done_at).toBeNull();
+  });
+
+  it('oyunculara rastgele sırayla bakar: liste yüksek kademeden başlayarak çekilse de ilk bakılanlar listeyi temsil eder', () => {
+    const db = new ScanDb(':memory:');
+    const rnd = seeded(11);
+    // Oyuncu listesi Şampiyonluk, BÜ, Ustalık, sonra Elmas I'den Zümrüt IV'e doğru çekilir.
+    const sizes: [number, number][] = [
+      [30, 10],
+      [29, 30],
+      [28, 160],
+      [27, 400],
+      [26, 500],
+      [25, 600],
+      [24, 700],
+      [23, 900],
+      [22, 1100],
+      [21, 1300],
+      [20, 1500],
+    ];
+    let i = 0;
+    sizes.forEach(([tier, n], k) => db.upsertPlayers(Array.from({ length: n }, () => ({ puuid: `p${i++}`, platform: 'euw1', route: 'europe' as const, tier, lp: 0 })), 1000 + k, rnd));
+    const total = sizes.reduce((a, [, n]) => a + n, 0);
+    const look = (n: number) =>
+      Array.from({ length: n }, () => {
+        const p = db.duePlayer('europe', 5000)!;
+        db.markChecked(p.puuid, 5000, 99_999, 0);
+        return p.puuid;
+      });
+    const order = look(600);
+    expect(new Set(order).size).toBe(600);
+    const tiers = order.map((p) => db.playerTier(p)!);
+    const share = (pred: (t: number) => boolean) => tiers.filter(pred).length / tiers.length;
+    const popShare = (pred: (t: number) => boolean) => sizes.filter(([t]) => pred(t)).reduce((a, [, n]) => a + n, 0) / total;
+    // Ustalık+ listenin %2,8'i; eklenme sırasıyla bakılsaydı ilk 600 bakışın üçte biri olurdu
+    expect(share((t) => t >= 28)).toBeLessThan(0.06);
+    expect(Math.abs(share((t) => t <= 23) - popShare((t) => t <= 23))).toBeLessThan(0.08);
+    expect(Math.abs(share((t) => t >= 24 && t <= 27) - popShare((t) => t >= 24 && t <= 27))).toBeLessThan(0.08);
+    // Yeni yamada sıra yeniden çekilir: ilk bakılanlar öncekilerle neredeyse hiç örtüşmez
+    expect(db.resetVisits('euw1')).toBe(total);
+    const again = look(100);
+    expect(again.filter((p) => order.slice(0, 100).includes(p)).length).toBeLessThan(10);
+  });
+
+  it('yeni yamada sunucunun oyuncularına baştan bakılır; diğer sunucular etkilenmez', () => {
+    const db = new ScanDb(':memory:');
+    const rnd = seeded(5);
+    db.upsertPlayers(
+      [
+        { puuid: 'a', platform: 'tr1', route: 'europe', tier: 20, lp: 0 },
+        { puuid: 'b', platform: 'tr1', route: 'europe', tier: 22, lp: 0 },
+        { puuid: 'c', platform: 'euw1', route: 'europe', tier: 22, lp: 0 },
+      ],
+      1000,
+      rnd,
+    );
+    for (const p of ['a', 'b', 'c']) db.markChecked(p, 2000, 90_000, 5);
+    expect(db.resetVisits('tr1')).toBe(2);
+    const rows = db.db.prepare('SELECT puuid, checked_at, next_at, games FROM players ORDER BY puuid').all() as Record<string, unknown>[];
+    expect(rows.map((x) => ({ ...x }))).toEqual([
+      { puuid: 'a', checked_at: 2000, next_at: null, games: 0 },
+      { puuid: 'b', checked_at: 2000, next_at: null, games: 0 },
+      { puuid: 'c', checked_at: 2000, next_at: 90_000, games: 5 },
+    ]);
+    expect(['a', 'b']).toContain(db.duePlayer('europe', 3000)?.puuid);
   });
 
   it('disk sınırında en eski yamayı özetler, ham satırlarını siler', () => {
@@ -319,16 +402,19 @@ describe('zaman çizelgesi', () => {
     expect(encodeTimeline({ info: { frames: [{ timestamp: 0, events: [] }] } }, memDict())).toEqual({ ok: false, reason: 'oyuncu-yok' });
   });
 
-  it('veritabanına yazılır, sözlük kapatıp açınca da çözer; remake maçının timeline\'ı istenmez', () => {
+  it('veritabanına yazılır, sözlük kapatıp açınca da çözer; remake maçının ve seçilmeyen maçın timeline\'ı istenmez', () => {
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'raphael-tl-')), 'm.db');
     let db = new ScanDb(file);
     const dict: Dict = { id: (x) => db.dictAdd(x), str: () => undefined };
     const ex = extractMatch(fakeMatchJson({ id: 'KR_9', platform: 'KR', puuids: puuids('k'), start: 0 }), () => undefined);
     const rm = extractMatch(fakeMatchJson({ id: 'KR_10', platform: 'KR', puuids: puuids('r'), start: 0, remake: true }), () => undefined);
-    if (!ex.ok || !rm.ok) throw new Error('extract');
-    const row = db.insertMatch(ex.match, ex.participants, ex.bans, { wireBytes: 1, rawBytes: 1, nowSec: 0 })!;
-    db.insertMatch(rm.match, rm.participants, rm.bans, { wireBytes: 1, rawBytes: 1, nowSec: 0 });
-    expect(db.nextMissingTimeline('asia', ['16.3'])).toEqual({ id: row, match_id: 'KR_9' }); // remake listede yok
+    const no = extractMatch(fakeMatchJson({ id: 'KR_11', platform: 'KR', puuids: puuids('n'), start: 0 }), () => undefined);
+    if (!ex.ok || !rm.ok || !no.ok) throw new Error('extract');
+    const row = db.insertMatch(ex.match, ex.participants, ex.bans, { wireBytes: 1, rawBytes: 1, nowSec: 0, timeline: true })!;
+    db.insertMatch(rm.match, rm.participants, rm.bans, { wireBytes: 1, rawBytes: 1, nowSec: 0, timeline: true });
+    const noRow = db.insertMatch(no.match, no.participants, no.bans, { wireBytes: 1, rawBytes: 1, nowSec: 0, timeline: false })!;
+    expect(db.db.prepare('SELECT timeline FROM matches WHERE id = ?').get(noRow)).toEqual({ timeline: 3 });
+    expect(db.nextMissingTimeline('asia', ['16.3'])).toEqual({ id: row, match_id: 'KR_9' }); // remake ve seçilmeyen listede yok
     const enc = encodeTimeline(fakeTimelineJson('KR_9', 12), dict);
     if (!enc.ok) throw new Error(enc.reason);
     db.saveTimeline(row, enc.data);
@@ -342,15 +428,21 @@ describe('zaman çizelgesi', () => {
     db.close();
   });
 
-  it('şema 1 veritabanını yükseltir: günlük sayaçlara timeline sütunları eklenir, veri kalır, eski maçların timeline\'ı tamamlanır', () => {
+  it('şema 1 veritabanını yükseltir: günlük sayaçlara timeline sütunları eklenir, veri kalır, seçilen eski maçların timeline\'ı tamamlanır', () => {
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'raphael-mig-')), 'm.db');
     let db = new ScanDb(file);
-    // Şema 1'in indirdiği maçlar: hepsinde timeline = 0, remake'te de
-    const ex = extractMatch(fakeMatchJson({ id: 'KR_9', platform: 'KR', puuids: puuids('k'), start: 0 }), () => undefined);
-    const rm = extractMatch(fakeMatchJson({ id: 'KR_10', platform: 'KR', puuids: puuids('r'), start: 0, remake: true }), () => undefined);
-    if (!ex.ok || !rm.ok) throw new Error('extract');
+    // Şema 1'in indirdiği maçlar: hepsinde timeline = 0, remake'te de. İlki timeline için seçilen, analize giren bir maç.
+    const ids = Array.from({ length: 30 }, (_, i) => `KR_${100 + i}`);
+    const wanted = ids.find((id) => wantsTimeline(id, 10))!;
+    const notWanted = ids.find((id) => !wantsTimeline(id, 10))!;
+    const known = () => 21;
+    const ex = extractMatch(fakeMatchJson({ id: wanted, platform: 'KR', puuids: puuids('k'), start: 0 }), known);
+    const rm = extractMatch(fakeMatchJson({ id: 'KR_10', platform: 'KR', puuids: puuids('r'), start: 0, remake: true }), known);
+    const other = extractMatch(fakeMatchJson({ id: notWanted, platform: 'KR', puuids: puuids('o'), start: 0 }), known);
+    if (!ex.ok || !rm.ok || !other.ok) throw new Error('extract');
     const row = db.insertMatch(ex.match, ex.participants, ex.bans, { wireBytes: 1, rawBytes: 1, nowSec: 0 })!;
     db.insertMatch(rm.match, rm.participants, rm.bans, { wireBytes: 1, rawBytes: 1, nowSec: 0 });
+    db.insertMatch(other.match, other.participants, other.bans, { wireBytes: 1, rawBytes: 1, nowSec: 0 });
     db.db.exec('UPDATE matches SET timeline = 0');
     // Şema 1'in günlük tablosu
     db.db.exec(`DROP TABLE daily; CREATE TABLE daily (day TEXT NOT NULL, route TEXT NOT NULL, matches INTEGER NOT NULL DEFAULT 0, requests INTEGER NOT NULL DEFAULT 0,
@@ -360,30 +452,87 @@ describe('zaman çizelgesi', () => {
     db.setMeta('schema', '1');
     db.close();
     db = new ScanDb(file);
-    expect(db.getMeta('schema')).toBe('2');
+    expect(db.getMeta('schema')).toBe('3');
     expect(db.daily('2026-11-27')).toEqual([expect.objectContaining({ route: 'europe', matches: 7, requests: 9, timelines: 0 })]);
     db.addDaily('2026-11-27', 'europe', { timelines: 2, timeline_stored_bytes: 100 });
     expect(db.daily('2026-11-27')[0]).toMatchObject({ matches: 7, timelines: 2, timeline_stored_bytes: 100 });
-    // Normal maçın timeline'ı istenir, remake'inki istenmez
-    expect(db.nextMissingTimeline('asia', ['16.3'])).toEqual({ id: row, match_id: 'KR_9' });
+    // Seçilen maçın timeline'ı istenir; remake'inki ve seçilmeyeninki istenmez
+    const states = db.db.prepare('SELECT match_id, timeline FROM matches ORDER BY id').all() as { match_id: string; timeline: number }[];
+    expect(states.map((x) => ({ ...x }))).toEqual([
+      { match_id: wanted, timeline: 0 },
+      { match_id: 'KR_10', timeline: 2 },
+      { match_id: notWanted, timeline: 3 },
+    ]);
+    expect(db.nextMissingTimeline('asia', ['16.3'])).toEqual({ id: row, match_id: wanted });
     db.saveTimeline(row, null);
     expect(db.nextMissingTimeline('asia', ['16.3'])).toBeUndefined();
+    db.close();
+  });
+
+  it('şema 2 veritabanını yükseltir: oyuncular rastgele sıraya girer, bu yamadaki maçları ve örneğin kademesi korunur', () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'raphael-mig3-')), 'm.db');
+    let db = new ScanDb(file);
+    // Şema 2'nin oyuncu ve örnek tabloları (sıra: next_at, eklenme anına bağlı; örnekte kademe yok)
+    db.db.exec(`
+      DROP TABLE players;
+      CREATE TABLE players (puuid TEXT PRIMARY KEY, platform TEXT NOT NULL, route TEXT NOT NULL, tier INTEGER NOT NULL, lp INTEGER NOT NULL,
+        seen_at INTEGER NOT NULL, checked_at INTEGER, next_at INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE INDEX players_next ON players(route, next_at);
+      INSERT INTO players VALUES ('a', 'kr', 'asia', 30, 900, 500, 1500, 90000), ('b', 'kr', 'asia', 20, 10, 500, NULL, 0),
+        ('c', 'kr', 'asia', 24, 50, 500, 1200, 80000), ('d', 'euw1', 'europe', 22, 0, 500, NULL, 0);
+      DROP TABLE patch_sample;
+      CREATE TABLE patch_sample (patch TEXT NOT NULL, puuid TEXT NOT NULL, platform TEXT NOT NULL, games INTEGER NOT NULL,
+        since INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (patch, puuid)) WITHOUT ROWID;
+      INSERT INTO patch_sample VALUES ('16.23', 'a', 'kr', 9, 1000, 1500), ('16.22', 'c', 'kr', 4, 100, 1200);
+      INSERT INTO patch_bounds(platform, patch, first_num, first_at, last_num, last_at, old_num, old_at) VALUES ('kr', '16.23', 10, 1000, 20, 1400, 9, 990);
+    `);
+    db.setMeta('schema', '2');
+    db.close();
+    db = new ScanDb(file);
+    expect(db.getMeta('schema')).toBe('3');
+    const players = db.db.prepare('SELECT puuid, tier, checked_at, next_at, games, rnd FROM players ORDER BY puuid').all() as Record<string, number | string | null>[];
+    expect(players.map(({ rnd: _, ...x }) => x)).toEqual([
+      { puuid: 'a', tier: 30, checked_at: 1500, next_at: null, games: 9 }, // bu yamada örnekteydi: maçları sayıldı
+      { puuid: 'b', tier: 20, checked_at: null, next_at: null, games: 0 },
+      { puuid: 'c', tier: 24, checked_at: 1200, next_at: null, games: 0 }, // örneği eski yamadan
+      { puuid: 'd', tier: 22, checked_at: null, next_at: null, games: 0 },
+    ]);
+    for (const p of players) expect(Number(p.rnd)).toBeGreaterThanOrEqual(0);
+    expect(new Set(players.map((p) => p.rnd)).size).toBe(4);
+    const sample = db.db.prepare('SELECT patch, puuid, tier FROM patch_sample ORDER BY patch').all() as Record<string, unknown>[];
+    expect(sample.map((x) => ({ ...x }))).toEqual([
+      { patch: '16.22', puuid: 'c', tier: 24 },
+      { patch: '16.23', puuid: 'a', tier: 30 },
+    ]);
+    // Eski dizin gitti; yeni dizinler kullanılıyor
+    const indexes = (db.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'players'").all() as { name: string }[]).map((x) => x.name).sort();
+    expect(indexes).toEqual(['players_due', 'players_fresh']);
+    const plan = (sql: string, ...args: (string | number)[]) => (db.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as { detail: string }[]).map((x) => x.detail).join(' | ');
+    expect(plan('SELECT puuid FROM players WHERE route = ? AND next_at <= ? ORDER BY next_at LIMIT 1', 'asia', 0)).toContain('players_due');
+    expect(plan('SELECT puuid FROM players WHERE route = ? AND next_at IS NULL ORDER BY rnd LIMIT 1', 'asia')).toContain('players_fresh');
+    // Herkese yeni sırayla bakılır; bu yamada bakılmış oyuncunun yalnız son bakıştan sonraki maçları çekilir
+    expect(['a', 'b', 'c']).toContain(db.duePlayer('asia', 2000)?.puuid);
     db.close();
   });
 });
 
 describe('tarayıcı ayarları', () => {
   it('bozuk ayarları düzeltir', () => {
-    expect(normalizeScannerSettings(undefined)).toEqual({ enabled: true, routes: ['europe', 'asia', 'americas', 'sea'], pauseInGame: true, diskLimitGb: 40, keepAwake: true });
+    expect(normalizeScannerSettings(undefined)).toEqual({ enabled: true, routes: ['europe', 'asia', 'americas', 'sea'], pauseAllInGame: false, diskLimitGb: 40, keepAwake: true });
     expect(normalizeScannerSettings({ enabled: false, routes: ['asia', 'xx' as never, 'europe'], diskLimitGb: 0.2 })).toEqual({
       enabled: false,
       routes: ['europe', 'asia'],
-      pauseInGame: true,
+      pauseAllInGame: false,
       diskLimitGb: 1,
       keepAwake: true,
     });
     expect(normalizeScannerSettings({ diskLimitGb: 'çok' as never }).diskLimitGb).toBe(40);
     expect(normalizeScannerSettings({ keepAwake: false }).keepAwake).toBe(false);
+    expect(normalizeScannerSettings({ pauseAllInGame: true }).pauseAllInGame).toBe(true);
+    // Eski ayar ("maç sırasında dur", varsayılanı açıktı) okunmaz: diğer bölgeler maçta da taranır
+    const old = normalizeScannerSettings({ pauseInGame: true } as never);
+    expect(old.pauseAllInGame).toBe(false);
+    expect(old).not.toHaveProperty('pauseInGame');
   });
 
   it('bilgisayarı yalnız tarama sürerken uyanık tutar', () => {

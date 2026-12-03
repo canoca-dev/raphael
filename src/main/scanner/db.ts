@@ -2,25 +2,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { RouteId } from '../../shared/scanner';
-import { comparePatch, DIAMOND_IV, MASTER, type BanRow, type MatchRow, type ParticipantRow } from './extract';
+import { comparePatch, DIAMOND_IV, ELO_MIN_KNOWN, MASTER, wantsTimeline, type BanRow, type MatchRow, type ParticipantRow } from './extract';
 
 // Dünya maçları veritabanı (%APPDATA%\raphael\world\matches.db).
 // Electron'un içindeki Node'un kendi SQLite'ı kullanılır (node:sqlite); ek bir yerel paket gerekmez.
 // Şema Aşama 2 (istatistik motoru), Aşama 5 (build) ve Aşama 6 (CS/XP) düşünülerek kuruldu.
 // Şema 2: zaman çizelgeleri (timelines, dict), yama sınırları (patch_bounds) ve oynanan maç tahmini için örneklem.
+// Şema 3 (3 Aralık 2026): oyunculara rastgele sırayla ve yeniden bakılır (players.rnd, games), örneklemde kademe,
+// timeline'ı istenmeyen maçlar (timeline = 3).
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 const PARTICIPANT_COLUMNS = 52;
 
-/** Özetlerde maçın kademesi: 0 az bilinen, 1 Zümrüt, 2 Elmas, 3 Ustalık+ */
-export const ELO_MIN_KNOWN = 4;
+export { ELO_MIN_KNOWN };
+
+/** Özetlerde maçın kademesi: 0 az bilinen (en az 4 Zümrüt+ değil), 1 Zümrüt, 2 Elmas, 3 Ustalık+ */
 const ELO_BUCKET_SQL = `CASE WHEN m.elo_known < ${ELO_MIN_KNOWN} THEN 0 WHEN m.elo_avg >= ${MASTER} THEN 3 WHEN m.elo_avg >= ${DIAMOND_IV} THEN 2 ELSE 1 END`;
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+/** SQLite'ın random()'ından 0 .. 2^31-1 (abs() en küçük sayıda taşar; maskeleme taşmaz). */
+const RANDOM_KEY_SQL = 'random() & 2147483647';
 
--- Zümrüt+ oyuncu listesi (league-v4). puuid'ler anahtarın projesine göre şifreli; proje değişirse liste sıfırlanır.
-CREATE TABLE IF NOT EXISTS players (
+const PLAYERS_COLUMNS = `
   puuid TEXT PRIMARY KEY,
   platform TEXT NOT NULL,
   route TEXT NOT NULL,
@@ -28,9 +30,17 @@ CREATE TABLE IF NOT EXISTS players (
   lp INTEGER NOT NULL,
   seen_at INTEGER NOT NULL,   -- listede son görüldüğü an (sn)
   checked_at INTEGER,         -- maç listesinin son çekildiği an (sn)
-  next_at INTEGER NOT NULL    -- maç listesi en erken ne zaman yeniden çekilir (sn)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS players_next ON players(route, next_at);
+  next_at INTEGER,            -- yeniden bakış zamanı (sn); NULL: güncel yamada henüz hiç bakılmadı
+  rnd INTEGER NOT NULL,       -- ilk bakış sırası: rastgele, her yeni yamada yeniden çekilir
+  games INTEGER NOT NULL DEFAULT 0  -- güncel yamada bu oyuncunun bulunan maçları (oyun hızı tahmini)
+`;
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+
+-- Zümrüt+ oyuncu listesi (league-v4). puuid'ler anahtarın projesine göre şifreli; proje değişirse liste sıfırlanır.
+-- Dizinleri aşağıda, INDEXES'te (eski şemadan yükseltmeden sonra kurulur).
+CREATE TABLE IF NOT EXISTS players (${PLAYERS_COLUMNS}) WITHOUT ROWID;
 
 -- Sunucu başına oyuncu listesi taramasının nerede kaldığı.
 CREATE TABLE IF NOT EXISTS league_crawl (
@@ -70,7 +80,9 @@ CREATE TABLE IF NOT EXISTS matches (
   wire_bytes INTEGER,
   raw_bytes INTEGER,
   scanned_at INTEGER NOT NULL,
-  timeline INTEGER NOT NULL DEFAULT 0   -- zaman çizelgesi: 0 indirilmedi, 1 saklandı, 2 yok (remake, Riot'ta yok ya da bozuk)
+  -- zaman çizelgesi: 0 indirilecek, 1 saklandı, 2 yok (remake, Riot'ta yok ya da bozuk),
+  -- 3 istenmedi (timeline yalnız analize giren maçların üçte birinde iner; extract.ts wantsTimeline)
+  timeline INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS matches_patch ON matches(patch, route);
 CREATE INDEX IF NOT EXISTS matches_no_timeline ON matches(route, patch) WHERE timeline = 0;
@@ -102,6 +114,7 @@ CREATE TABLE IF NOT EXISTS patch_sample (
   games INTEGER NOT NULL,
   since INTEGER NOT NULL,  -- sayımın başladığı an (sn)
   at INTEGER NOT NULL,     -- sayımın yapıldığı an (sn)
+  tier INTEGER,            -- o anki kademesi (şema 3; tahmin kademe kademe yapılır)
   PRIMARY KEY (patch, puuid)
 ) WITHOUT ROWID;
 
@@ -168,6 +181,14 @@ CREATE TABLE IF NOT EXISTS summary_lanes (
 ) WITHOUT ROWID;
 `;
 
+/** Eski şemadan yükseltmeden sonra kurulan dizinler (yeni sütunları kullanıyorlar). */
+const INDEXES = `
+-- Yeniden bakış zamanı gelmiş oyuncular (en çok bekleyen önce).
+CREATE INDEX IF NOT EXISTS players_due ON players(route, next_at) WHERE next_at IS NOT NULL;
+-- Güncel yamada henüz bakılmamış oyuncular, rastgele sırayla.
+CREATE INDEX IF NOT EXISTS players_fresh ON players(route, rnd) WHERE next_at IS NULL;
+`;
+
 export interface DailyRow {
   route: string;
   matches: number;
@@ -208,6 +229,7 @@ export interface PatchBound {
 
 export interface SampleStats {
   platform: string;
+  tier: number | null; // örneğe girdiği andaki kademesi (şema 3'ten önceki örneklerde listeden düşmüşse yok)
   players: number;
   games: number;
   exposure: number; // oyuncu x saniye
@@ -225,6 +247,7 @@ export interface DuePlayer {
   puuid: string;
   platform: string;
   checked_at: number | null;
+  games: number; // güncel yamada şimdiye kadar bulunan maçları
 }
 
 export class ScanDb {
@@ -243,6 +266,8 @@ export class ScanDb {
     if (v && Number(v) > SCHEMA_VERSION) throw new Error(`Veritabanı daha yeni bir Raphael sürümünden (şema ${v})`);
     this.db.exec(SCHEMA);
     if (v && Number(v) < 2) this.migrateTo2();
+    if (v && Number(v) < 3) this.migrateTo3();
+    this.db.exec(INDEXES);
     this.setMeta('schema', String(SCHEMA_VERSION));
   }
 
@@ -255,6 +280,39 @@ export class ScanDb {
     this.tx(() => {
       for (const c of DAILY_COLUMNS) if (!cols.has(c)) this.db.exec(`ALTER TABLE daily ADD COLUMN ${c} INTEGER NOT NULL DEFAULT 0`);
       this.db.exec('UPDATE matches SET timeline = 2 WHERE remake = 1 AND timeline = 0');
+    });
+  }
+
+  /**
+   * Şema 2 -> 3 (3 Aralık 2026):
+   * - players: ilk bakış sırası rastgele (rnd); next_at yalnız yeniden bakış zamanı (NULL: güncel yamada bakılmadı);
+   *   games güncel yamada bulunan maçlar. Eski sıra listeye eklenme anına bağlıydı ve yüksek kademelere kaymıştı:
+   *   herkes yeniden, rastgele sıraya girer. Bu yamada bakılmış oyuncuların checked_at'i kalır; sıraları gelince
+   *   yalnız son bakıştan sonraki maçları çekilir, örneğe ikinci kez girmezler.
+   * - patch_sample: oyuncunun kademesi (oynanan maç tahmini kademe kademe yapılır).
+   * - Timeline politikası: timeline'ı bekleyen maçlardan seçilmeyenler 3 (istenmedi) olur.
+   */
+  private migrateTo3() {
+    const sampleCols = new Set((this.db.prepare('PRAGMA table_info(patch_sample)').all() as { name: string }[]).map((c) => c.name));
+    this.tx(() => {
+      this.db.exec(`
+        CREATE TABLE players_v3 (${PLAYERS_COLUMNS}) WITHOUT ROWID;
+        INSERT INTO players_v3(puuid, platform, route, tier, lp, seen_at, checked_at, next_at, rnd, games)
+          SELECT puuid, platform, route, tier, lp, seen_at, checked_at, NULL, ${RANDOM_KEY_SQL}, 0 FROM players;
+        DROP TABLE players;
+        ALTER TABLE players_v3 RENAME TO players;
+      `);
+      if (!sampleCols.has('tier')) this.db.exec('ALTER TABLE patch_sample ADD COLUMN tier INTEGER');
+      this.db.exec('UPDATE patch_sample SET tier = (SELECT p.tier FROM players p WHERE p.puuid = patch_sample.puuid) WHERE tier IS NULL');
+      // Bu yamada örneğe girmiş oyuncuların maçları (eski sürüm kimseye ikinci kez bakmıyordu; örnekteki sayı hepsi).
+      const sampled = this.db
+        .prepare('SELECT s.puuid, s.games FROM patch_sample s JOIN patch_bounds b ON b.platform = s.platform AND b.patch = s.patch')
+        .all() as { puuid: string; games: number }[];
+      const setGames = this.db.prepare('UPDATE players SET games = ? WHERE puuid = ?');
+      for (const s of sampled) setGames.run(Number(s.games), s.puuid);
+      const pending = this.db.prepare('SELECT id, match_id, elo_known FROM matches WHERE timeline = 0').all() as { id: number; match_id: string; elo_known: number }[];
+      const notWanted = this.db.prepare('UPDATE matches SET timeline = 3 WHERE id = ?');
+      for (const m of pending) if (!wantsTimeline(m.match_id, Number(m.elo_known))) notWanted.run(m.id);
     });
   }
 
@@ -296,11 +354,12 @@ export class ScanDb {
   // ---- Oyuncu listesi ----
 
   upsertPlayers(rows: { puuid: string; platform: string; route: RouteId; tier: number; lp: number }[], nowSec: number, random: () => number) {
-    const ins = this.q(`INSERT INTO players(puuid, platform, route, tier, lp, seen_at, checked_at, next_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+    const ins = this.q(`INSERT INTO players(puuid, platform, route, tier, lp, seen_at, checked_at, next_at, rnd, games) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, 0)
       ON CONFLICT(puuid) DO UPDATE SET platform = excluded.platform, route = excluded.route, tier = excluded.tier, lp = excluded.lp, seen_at = excluded.seen_at`);
     this.tx(() => {
-      // Yeni oyuncular geçmiş, rastgele bir zamana yazılır: sırayla değil karışık seçilsinler (örneklem yanlı olmasın).
-      for (const r of rows) ins.run(r.puuid, r.platform, r.route, r.tier, r.lp, nowSec, nowSec - Math.floor(random() * 1_000_000));
+      // İlk bakış sırası rastgele bir sayı: listeye eklenme sırasından (önce yüksek kademeler) bağımsız.
+      // Eski sürümde sıra eklenme anına bağlıydı; listenin küçük bir kısmına bakıldığı için örnek yüksek kademelere kaymıştı.
+      for (const r of rows) ins.run(r.puuid, r.platform, r.route, r.tier, r.lp, nowSec, Math.floor(random() * 2 ** 31));
     });
   }
 
@@ -308,14 +367,28 @@ export class ScanDb {
     return (this.q('SELECT tier FROM players WHERE puuid = ?').get(puuid) as { tier: number } | undefined)?.tier;
   }
 
+  /**
+   * Sıradaki oyuncu: önce yeniden bakış zamanı gelmiş olanlar (en çok bekleyen önce), yoksa güncel yamada henüz
+   * bakılmamışlardan rastgele sıradaki. Böylece bakılan oyuncuların yama boyunca bütün maçları toplanır; yeni
+   * oyunculara kota artınca bakılır.
+   */
   duePlayer(route: RouteId, nowSec: number): DuePlayer | undefined {
-    return this.q('SELECT puuid, platform, checked_at FROM players WHERE route = ? AND next_at <= ? ORDER BY next_at LIMIT 1').get(route, nowSec) as
-      | DuePlayer
-      | undefined;
+    const row = (this.q('SELECT puuid, platform, checked_at, games FROM players WHERE route = ? AND next_at <= ? ORDER BY next_at LIMIT 1').get(route, nowSec) ??
+      this.q('SELECT puuid, platform, checked_at, games FROM players WHERE route = ? AND next_at IS NULL ORDER BY rnd LIMIT 1').get(route)) as DuePlayer | undefined;
+    return row && { ...row, games: Number(row.games) };
   }
 
-  markChecked(puuid: string, nowSec: number, nextSec: number) {
-    this.q('UPDATE players SET checked_at = ?, next_at = ? WHERE puuid = ?').run(nowSec, nextSec, puuid);
+  /** Maç listesi çekildi: bir sonraki bakış zamanı ve (verildiyse) güncel yamada bulunan maç sayısı. */
+  markChecked(puuid: string, nowSec: number, nextSec: number, games?: number) {
+    this.q('UPDATE players SET checked_at = ?, next_at = ?, games = COALESCE(?, games) WHERE puuid = ?').run(nowSec, nextSec, games ?? null, puuid);
+  }
+
+  /**
+   * Bu sunucuya yeni yama geldi: herkese yeni yamada ilk kez bakılacak, yeniden çekilen rastgele bir sırayla
+   * (her yamanın örneği öncekinden bağımsız olsun).
+   */
+  resetVisits(platform: string): number {
+    return Number(this.q(`UPDATE players SET next_at = NULL, games = 0, rnd = ${RANDOM_KEY_SQL} WHERE platform = ?`).run(platform).changes);
   }
 
   /** Maç listesi en erken bu zamanda tekrar denenir (geçici hata). */
@@ -344,9 +417,10 @@ export class ScanDb {
     return new Map(rows.map((r) => [r.route, Number(r.n)]));
   }
 
-  playerCountsByPlatform(): Map<string, number> {
-    const rows = this.q('SELECT platform, COUNT(*) AS n FROM players GROUP BY platform').all() as { platform: string; n: number }[];
-    return new Map(rows.map((r) => [r.platform, Number(r.n)]));
+  /** Sunucu ve kademe başına listedeki oyuncu sayısı. */
+  playerCountsByTier(): { platform: string; tier: number; n: number }[] {
+    const rows = this.q('SELECT platform, tier, COUNT(*) AS n FROM players GROUP BY platform, tier').all() as { platform: string; tier: number; n: number }[];
+    return rows.map((r) => ({ platform: r.platform, tier: Number(r.tier), n: Number(r.n) }));
   }
 
   crawlState(platform: string): CrawlState {
@@ -426,8 +500,11 @@ export class ScanDb {
 
   // ---- Maçlar ----
 
-  /** Maçı yazar; yeni satırın kimliğini döner (zaten varsa undefined). Remake maçlarının zaman çizelgesi istenmez. */
-  insertMatch(m: MatchRow, parts: ParticipantRow[], bans: BanRow[], meta: { wireBytes: number; rawBytes: number; nowSec: number }): number | undefined {
+  /**
+   * Maçı yazar; yeni satırın kimliğini döner (zaten varsa undefined). Remake maçlarının zaman çizelgesi istenmez;
+   * meta.timeline false ise de istenmez (tarayıcı timeline'ı maçların yalnız bir kısmında indirir).
+   */
+  insertMatch(m: MatchRow, parts: ParticipantRow[], bans: BanRow[], meta: { wireBytes: number; rawBytes: number; nowSec: number; timeline?: boolean }): number | undefined {
     return this.tx(() => {
       const r = this.q(`INSERT OR IGNORE INTO matches(match_id, platform, route, patch, version, started_at, duration, winner, remake, elo_known, elo_avg, wire_bytes, raw_bytes, scanned_at, timeline)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
@@ -445,7 +522,7 @@ export class ScanDb {
         meta.wireBytes,
         meta.rawBytes,
         meta.nowSec,
-        m.remake ? 2 : 0,
+        m.remake ? 2 : meta.timeline === false ? 3 : 0,
       );
       this.q('DELETE FROM queue WHERE match_id = ?').run(m.matchId);
       if (!Number(r.changes)) return undefined;
@@ -528,44 +605,57 @@ export class ScanDb {
     );
   }
 
+  /** Örneğe ekler (oyuncunun yama başından beri eksiksiz sayılan maçları); kademesi listeden okunur. */
   addSample(patch: string, puuid: string, platform: string, games: number, since: number, at: number) {
-    this.q('INSERT OR IGNORE INTO patch_sample(patch, puuid, platform, games, since, at) VALUES (?, ?, ?, ?, ?, ?)').run(patch, puuid, platform, games, since, at);
+    this.q('INSERT OR IGNORE INTO patch_sample(patch, puuid, platform, games, since, at, tier) VALUES (?, ?, ?, ?, ?, ?, (SELECT tier FROM players WHERE puuid = ?))').run(
+      patch,
+      puuid,
+      platform,
+      games,
+      since,
+      at,
+      puuid,
+    );
   }
 
+  /** Örnek, sunucu ve kademe başına: oyuncu sayısı, maçları ve toplam süreleri. */
   sampleStats(patch: string): SampleStats[] {
-    const rows = this.q('SELECT platform, COUNT(*) AS players, SUM(games) AS games, SUM(at - since) AS exposure FROM patch_sample WHERE patch = ? GROUP BY platform').all(
-      patch,
-    ) as { platform: string; players: number; games: number; exposure: number }[];
-    return rows.map((r) => ({ platform: r.platform, players: Number(r.players), games: Number(r.games), exposure: Number(r.exposure) }));
+    const rows = this.q(
+      'SELECT platform, tier, COUNT(*) AS players, SUM(games) AS games, SUM(at - since) AS exposure FROM patch_sample WHERE patch = ? GROUP BY platform, tier',
+    ).all(patch) as { platform: string; tier: number | null; players: number; games: number; exposure: number }[];
+    return rows.map((r) => ({
+      platform: r.platform,
+      tier: r.tier === null ? null : Number(r.tier),
+      players: Number(r.players),
+      games: Number(r.games),
+      exposure: Number(r.exposure),
+    }));
   }
 
   /**
-   * Bu yamanın maçlarında 1 / (maçtaki listede bilinen oyuncu sayısı) ortalaması, sunucu başına.
-   * Maçlar oyuncular üzerinden bulunduğu için bir maçın bulunma olasılığı içindeki Zümrüt+ oyuncu sayısıyla orantılıdır;
-   * bu ortalama, oyuncuların oynadığı toplam maçtan farklı maç sayısına geçişi sağlar.
+   * Bu yamanın bu sunucudaki maçlarında listede bilinen (Zümrüt+) oyuncu sayısının dağılımı: k -> maç sayısı.
    * Yalnız oyuncu listesi tamamlandıktan sonra inen maçlar sayılır (öncesinde bilinen oyuncu sayısı eksik kalır).
    */
-  inverseKnown(patch: string, sinceByPlatform: Map<string, number>): Map<string, { n: number; mean: number }> {
-    const out = new Map<string, { n: number; mean: number }>();
-    for (const [platform, since] of sinceByPlatform) {
-      const r = this.q('SELECT COUNT(*) AS n, AVG(1.0 / elo_known) AS mean FROM matches WHERE platform = ? AND patch = ? AND elo_known > 0 AND scanned_at >= ?').get(
-        platform.toUpperCase(),
-        patch,
-        since,
-      ) as { n: number; mean: number | null };
-      if (Number(r.n) > 0 && r.mean !== null) out.set(platform, { n: Number(r.n), mean: Number(r.mean) });
-    }
-    return out;
+  knownDistribution(patch: string, platform: string, sinceSec: number): Map<number, number> {
+    const rows = this.q('SELECT elo_known AS k, COUNT(*) AS n FROM matches WHERE patch = ? AND platform = ? AND elo_known > 0 AND scanned_at >= ? GROUP BY elo_known').all(
+      patch,
+      platform.toUpperCase(),
+      sinceSec,
+    ) as { k: number; n: number }[];
+    return new Map(rows.map((r) => [Number(r.k), Number(r.n)]));
   }
 
-  /** Bu yamada sunucu başına indirilen maç ve saklanan zaman çizelgesi. */
-  patchMatchCounts(patch: string): Map<string, { matches: number; timelines: number }> {
-    const rows = this.q('SELECT platform, COUNT(*) AS n, SUM(timeline = 1) AS tl FROM matches WHERE patch = ? GROUP BY platform').all(patch) as {
+  /** Bu yamada sunucu başına indirilen maç, analize giren maç (en az 4 Zümrüt+) ve saklanan zaman çizelgesi. */
+  patchMatchCounts(patch: string): Map<string, { matches: number; eligible: number; timelines: number }> {
+    const rows = this.q(`SELECT platform, COUNT(*) AS n, SUM(elo_known >= ${ELO_MIN_KNOWN}) AS el, SUM(timeline = 1) AS tl FROM matches WHERE patch = ? GROUP BY platform`).all(
+      patch,
+    ) as {
       platform: string;
       n: number;
+      el: number;
       tl: number;
     }[];
-    return new Map(rows.map((r) => [r.platform.toLowerCase(), { matches: Number(r.n), timelines: Number(r.tl ?? 0) }]));
+    return new Map(rows.map((r) => [r.platform.toLowerCase(), { matches: Number(r.n), eligible: Number(r.el ?? 0), timelines: Number(r.tl ?? 0) }]));
   }
 
   /** Yama ve bölge başına maç sayısı (matches_patch dizininden; tabloya inmez). */

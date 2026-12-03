@@ -11,8 +11,8 @@ import {
   type ScannerSettings,
   type ScannerStatus,
 } from '../../shared/scanner';
-import type { DuePlayer, PatchBound, ScanDb } from './db';
-import { comparePatch, extractMatch, tierScore } from './extract';
+import type { DuePlayer, PatchBound, SampleStats, ScanDb } from './db';
+import { comparePatch, ELO_MIN_KNOWN, extractMatch, tierScore, wantsTimeline } from './extract';
 import type { HttpGet, HttpResponse } from './http';
 import { describeLimits, HostBudget, parseCountHeader, parseRateHeader } from './ratelimit';
 import { encodeTimeline, type Dict } from './timeline';
@@ -24,6 +24,11 @@ import { encodeTimeline, type Dict } from './timeline';
 // tamamlar, sonra kuyruktaki maçları indirir, kuyruk azalınca sıradaki Zümrüt+ oyuncunun güncel yamadaki maç
 // kimliklerini çeker. Her sunucu (euw1, kr...) için ayrı bir döngü de oyuncu listesini (league-v4) çeker;
 // sunucuların kotası ayrı olduğu için bu, maç indirme kotasından bir şey eksiltmez.
+//
+// Hangi oyuncuya bakılır (3 Aralık 2026): önce yeniden bakış zamanı gelmiş olanlara (bakılan oyuncuların yama
+// boyunca bütün maçları toplansın), yoksa güncel yamada henüz bakılmamışlara rastgele sırayla (örnek kademelere
+// nüfusla orantılı dağılsın). Yeniden bakış oyuncunun oyun hızına göre, ~3 yeni maç birikince. Yeni yama gelince
+// sıra yeniden çekilir. Timeline analize giren maçların üçte birinde iner (extract.ts wantsTimeline).
 //
 // Yalnız güncel yamanın maçları indirilir. Yamanın başladığı an sunucu başına veriden bulunur: maç numaraları
 // sunucuda zamanla artar, bir oyuncunun maç listesinde yama sınırı birkaç maç indirilerek ikili aramayla bulunur
@@ -41,8 +46,17 @@ export const realClock: Clock = {
 
 /** Taramanın kotadan aldığı pay. Sınırın tamamı kullanılmaz; yanıtların gecikmesi ve saat farkı için pay kalır. */
 export const FULL_SHARE = 0.9;
-/** Client açıkken kendi bölgende: seçim ekranı başladığında senin isteklerine hemen yer kalsın. */
+/**
+ * Kendi bölgende client açıkken ve sen bilgisayarın başındayken: seçim ekranı başladığında senin isteklerine hemen
+ * yer kalsın. Raphael seçim ekranında Avrupa'ya ~40 istek atıyor; sıra çoğu zaman bir dakikadan kısa sürüyor
+ * (27 Kas - 3 Ara günlüğü: 57 sıranın ortancası 36 sn), yani sıra beklerken kota penceresi boşalmaya yetmiyor.
+ */
 export const SHARED_SHARE = 0.5;
+/**
+ * Başına döndüğünde ya da client açıldığında kendi bölgende bu kadar süre hiç istek atılmaz: başında değilken tam
+ * payla dolan 2 dakikalık kota penceresi boşalsın, seçim ekranına kadar sana yer kalsın.
+ */
+export const RETURN_QUIET_MS = 120_000;
 
 const PRE_GAME = new Set(['Matchmaking', 'ReadyCheck', 'ChampSelect']);
 const IN_GAME = new Set(['GameStart', 'InProgress', 'Reconnect']);
@@ -55,9 +69,15 @@ const MAX_ID_PAGES = 5; // bir oyuncunun yamadaki en fazla 500 maçı
 const TIMELINE_TRIES = 3;
 const ESTIMATE_MIN_PLAYERS = 30; // tahmin için en az bu kadar oyuncunun eksiksiz sayımı
 const ESTIMATE_MIN_MATCHES = 50;
+const TIER_MIN_SAMPLE = 20; // bir kademenin kendi oyun hızı için en az bu kadar örnek; azsa bütün örneğin hızı
 const RATE_WINDOW_MS = 3600_000;
-const RECHECK_SEC = 12 * 3600; // aynı oyuncuya en erken 12 saat sonra yeniden bakılır
-const RECHECK_JITTER_SEC = 12 * 3600;
+// Yeniden bakış: oyuncunun maç listesinde yaklaşık bu kadar yeni maç birikince (bir istekle ~3 maç bulunur).
+const REVISIT_GAMES = 3;
+const REVISIT_MIN_SEC = 12 * 3600; // aynı oyuncuya en erken 12 saat sonra
+const REVISIT_MAX_SEC = 5 * 86_400; // az oynayana da en geç 5 günde bir
+// Oyun hızı tahmininin önseli: ortalama Zümrüt+ oyuncu günde ~0,65 Tek/Çift maç (3 Aralık ölçümü), iki günlük ağırlık.
+const RATE_PRIOR_GAMES = 1.3;
+const RATE_PRIOR_DAYS = 2;
 const CRAWL_EVERY_SEC = 48 * 3600; // oyuncu listeleri 2 günde bir yenilenir
 const LEAGUE_MIN_INTERVAL_MS = 3000; // oyuncu listesi yavaş çekilir (internet ve kota için)
 const MAX_LEAGUE_PAGES = 5000;
@@ -109,9 +129,12 @@ export interface ScannerDeps {
   dbPath?: string;
   /** Veritabanının bulunduğu diskteki boş yer (bayt). */
   freeBytes?: () => number | undefined;
+  /** Başına döndükten ya da client açıldıktan sonra kendi bölgende sessiz kalınan süre (ms). Yalnız testler kısaltır. */
+  returnQuietMs?: number;
 }
 
 type Estimate = NonNullable<RouteStatus['estimate']>;
+type PlatformEstimate = Omit<Estimate, 'partial'>;
 
 class Stopped extends Error {}
 
@@ -161,8 +184,10 @@ export class Scanner {
   private dictStrs = new Map<number, string>();
   private timelineFails = new Map<number, number>();
   private recent = new Map<RouteId, number[]>();
-  private patchCounts = new Map<string, { matches: number; timelines: number }>(); // sunucu -> güncel yamada
+  private patchCounts = new Map<string, { matches: number; eligible: number; timelines: number }>(); // sunucu -> güncel yamada
   private estimates = new Map<RouteId, Estimate>();
+  /** Bu ana kadar kendi bölgende istek atılmaz (başına döndün ya da client açıldı). */
+  private homeQuietUntil = 0;
   private dumpedTimeline = false;
   private work = new Map<RouteId, 'running' | 'waiting'>();
   private lastError = new Map<RouteId, string>();
@@ -222,6 +247,11 @@ export class Scanner {
   }
 
   setActivity(a: ScanActivity) {
+    const prev = this.activity;
+    // Başına döndün ya da client açıldı: birazdan oynayabilirsin, kendi bölgende kota penceresi boşalsın.
+    if ((prev.away && !a.away) || (prev.client !== 'connected' && a.client === 'connected')) {
+      this.homeQuietUntil = this.clock.now() + (this.deps.returnQuietMs ?? RETURN_QUIET_MS);
+    }
     this.activity = a;
     this.waker.wake();
     this.emitStatus(true);
@@ -267,13 +297,19 @@ export class Scanner {
     return host === this.deps.home.platform || host === this.deps.home.region;
   }
 
-  /** Bu adreste taramanın kullanabileceği pay (0: hiç istek atma). */
+  /**
+   * Bu adreste taramanın kullanabileceği pay (0: hiç istek atma). Diğer bölgelerin kotası seninkinden ayrı; maç
+   * sırasında da tam payla sürerler (ayarda "bütün bölgelerde dur" açık değilse). Kendi bölgende: sıra, seçim ve
+   * maç sırasında 0; başına döndükten ya da client açıldıktan sonraki 2 dakikada 0; client açıkken ve sen
+   * başındayken yarı; client kapalıyken ya da sen başında değilken tam.
+   */
   shareFor(host: string): number {
-    const { phase, client, inGame } = this.activity;
+    const { phase, client, inGame, away } = this.activity;
     const home = this.isHome(host);
-    if (inGame || IN_GAME.has(phase)) return home || this.settings.pauseInGame ? 0 : FULL_SHARE;
-    if (PRE_GAME.has(phase)) return home ? 0 : FULL_SHARE;
-    if (client === 'connected' && home) return SHARED_SHARE;
+    if (inGame || IN_GAME.has(phase)) return home || this.settings.pauseAllInGame ? 0 : FULL_SHARE;
+    if (!home) return FULL_SHARE;
+    if (PRE_GAME.has(phase) || this.clock.now() < this.homeQuietUntil) return 0;
+    if (client === 'connected' && !away) return SHARED_SHARE;
     return FULL_SHARE;
   }
 
@@ -298,7 +334,10 @@ export class Scanner {
       if (!this.running) throw new Stopped();
       if (!gate()) return false;
       b.share = this.shareFor(host);
-      const w = b.waitTime(this.clock.now(), method);
+      const now = this.clock.now();
+      let w = b.waitTime(now, method);
+      // Kendi bölgendeki sessiz süre bitince hemen devam edilsin (pay 0 iken bekleme sınırsız görünür).
+      if (w === Infinity && this.isHome(host) && this.homeQuietUntil > now) w = this.homeQuietUntil - now;
       if (w <= 0) return true;
       await this.waker.wait(w);
     }
@@ -446,7 +485,9 @@ export class Scanner {
           old_num: Math.min(b.last_num, id.num - 1),
           old_at: b.last_at,
         };
-        this.log('info', `Yeni yama ${patch} (${id.platform}); bu sunucuda ${b.patch} maçları artık indirilmeyecek`);
+        // Yeni yamada oyunculara baştan, yeniden çekilen rastgele bir sırayla bakılır (her yamanın örneği bağımsız).
+        const reset = this.db.resetVisits(id.platform);
+        this.log('info', `Yeni yama ${patch} (${id.platform}); bu sunucuda ${b.patch} maçları artık indirilmeyecek, ${reset} oyuncuya yeni sırayla bakılacak`);
       } else if (c === 0) {
         if (id.num < b.first_num) next = { ...b, first_num: id.num, first_at: startSec };
         else if (id.num > b.last_num) next = { ...b, last_num: id.num, last_at: startSec };
@@ -508,11 +549,13 @@ export class Scanner {
 
   /**
    * Oyuncunun güncel yamadaki maç kimliklerini çeker. Bu yamada ilk bakışta yama başından beri (eksiksiz
-   * sayılırsa oynanan maç tahmininin örneklemine girer), sonraki bakışlarda son bakıştan beri.
+   * sayılırsa oynanan maç tahmininin örneklemine girer), sonraki bakışlarda son bakıştan beri. Bir sonraki bakış
+   * oyuncunun oyun hızına göre zamanlanır.
    */
   private async fetchIds(route: RouteId, player: DuePlayer) {
     const nowSec = this.sec();
     const pl = player.platform;
+    const patchBefore = this.bounds.get(pl)?.patch;
     const start = this.patchStart(pl);
     const floor = nowSec - MAX_PATCH_WINDOW_SEC;
     const firstLook = player.checked_at === null || start === undefined || player.checked_at < start;
@@ -549,18 +592,37 @@ export class Scanner {
       route,
       nowSec,
     );
-    this.db.markChecked(player.puuid, nowSec, nowSec + RECHECK_SEC + Math.floor(this.random() * RECHECK_JITTER_SEC));
+
+    // Bu bakışta bulunan, oyuncunun kendi sunucusunda güncel yamadan maçları.
+    const b = this.bounds.get(pl);
+    const found = b
+      ? ids.filter((id) => {
+          const m = parseMatchId(id);
+          return !!m && m.platform === pl && (b.old_num === null || m.num > b.old_num);
+        }).length
+      : 0;
+    // Güncel yamada şimdiye kadar bulunanlar: ilk bakışta (ya da bu sırada yama değiştiyse) yalnız bunlar.
+    const games = (firstLook || b?.patch !== patchBefore ? 0 : player.games) + found;
+    this.db.markChecked(player.puuid, nowSec, this.nextVisit(pl, games, nowSec), games);
 
     // Örneklem: yama başından beri eksiksiz sayılan maçları (oynamadıysa 0).
-    const b = this.bounds.get(pl);
     const patchSince = this.patchStart(pl);
     if (firstLook && complete && b && patchSince !== undefined && since <= patchSince) {
-      const games = ids.filter((id) => {
-        const m = parseMatchId(id);
-        return m && m.platform === pl && (b.old_num === null || m.num > b.old_num);
-      }).length;
-      this.db.addSample(b.patch, player.puuid, pl, games, patchSince, nowSec);
+      this.db.addSample(b.patch, player.puuid, pl, found, patchSince, nowSec);
     }
+  }
+
+  /**
+   * Bir sonraki bakış zamanı: oyuncunun maç listesinde ~REVISIT_GAMES yeni maç birikince. Oyun hızı =
+   * (güncel yamada bulunan maç + önsel) / (yamanın geçen günü + önsel); önsel ortalama bir Zümrüt+ oyuncu.
+   * Çok oynayana günde bir-iki kez, az oynayana birkaç günde bir bakılır.
+   */
+  private nextVisit(platform: string, games: number, nowSec: number): number {
+    const start = this.patchStart(platform);
+    const days = start === undefined ? 0 : Math.max(0, nowSec - start) / 86_400;
+    const perDay = (games + RATE_PRIOR_GAMES) / (days + RATE_PRIOR_DAYS);
+    const sec = Math.min(REVISIT_MAX_SEC, Math.max(REVISIT_MIN_SEC, (REVISIT_GAMES / perDay) * 86_400));
+    return nowSec + Math.round(sec * (0.9 + 0.2 * this.random()));
   }
 
   private idsFailed(route: RouteId, puuid: string, status: number, nowSec: number) {
@@ -576,7 +638,7 @@ export class Scanner {
         this.waker.wake();
       }
     } else if (status === 404) {
-      this.db.markChecked(puuid, nowSec, nowSec + RECHECK_SEC + Math.floor(this.random() * RECHECK_JITTER_SEC));
+      this.db.markChecked(puuid, nowSec, nowSec + REVISIT_MAX_SEC);
     } else if (status !== 429 && status !== 401 && status !== 403) {
       this.db.postponePlayer(puuid, nowSec + 600);
       this.lastError.set(route, status ? `Riot hata verdi (${status})` : "Riot'a ulaşılamadı");
@@ -636,7 +698,12 @@ export class Scanner {
         this.db.skip(matchId, 'ozetlenmis-yama', nowSec);
         return 'skip';
       }
-      const row = this.db.insertMatch(ex.match, ex.participants, ex.bans, { wireBytes: res.wireBytes, rawBytes: res.body.length, nowSec });
+      const row = this.db.insertMatch(ex.match, ex.participants, ex.bans, {
+        wireBytes: res.wireBytes,
+        rawBytes: res.body.length,
+        nowSec,
+        timeline: wantsTimeline(ex.match.matchId, ex.match.eloKnown),
+      });
       if (row !== undefined) {
         this.db.addDaily(dayKey(this.clock.now()), route, { matches: 1, match_wire_bytes: res.wireBytes, match_raw_bytes: res.body.length });
         this.counts.matches.set(route, (this.counts.matches.get(route) ?? 0) + 1);
@@ -644,8 +711,8 @@ export class Scanner {
         if (p) p.matches++;
         else this.counts.patches = [{ patch: ex.match.patch, matches: 1 }, ...this.counts.patches].sort((a, b) => comparePatch(b.patch, a.patch));
         const pl = ex.match.platform.toLowerCase();
-        const pc = this.patchCounts.get(pl) ?? { matches: 0, timelines: 0 };
-        this.patchCounts.set(pl, { ...pc, matches: pc.matches + 1 });
+        const pc = this.patchCounts.get(pl) ?? { matches: 0, eligible: 0, timelines: 0 };
+        this.patchCounts.set(pl, { ...pc, matches: pc.matches + 1, eligible: pc.eligible + (ex.match.eloKnown >= ELO_MIN_KNOWN ? 1 : 0) });
         const rec = this.recent.get(route) ?? [];
         rec.push(this.clock.now());
         this.recent.set(route, rec);
@@ -875,53 +942,96 @@ export class Scanner {
     this.refreshEstimates();
   }
 
-  /**
-   * Güncel yamada oynanan maç tahmini, sunucu başına:
-   *   oyuncu başına saniyede maç = örneklenen oyuncuların yama başından beri maçları / toplam süreleri
-   *   oyuncuların oynadığı maç (oyuncu x maç) = bu oran x listedeki oyuncu x yamanın süresi
-   *   farklı maç = bu x ortalama(1 / maçtaki Zümrüt+ oyuncu sayısı)
-   * Maçlar oyuncular üzerinden bulunduğundan bir maçın bulunma olasılığı içindeki Zümrüt+ oyuncu sayısıyla
-   * orantılıdır; indirilen maçlarda 1/k'nın ortalaması tam da oyuncu x maç sayısını maç sayısına çevirir.
-   */
+  /** Güncel yamada oynanan maç tahmini, her sunucu için (bkz. estimatePlatform). */
   private refreshEstimates() {
     const nowSec = this.sec();
     const patches = [...new Set([...this.bounds.values()].map((b) => b.patch))];
     this.patchCounts = new Map();
-    const perPlatform = new Map<string, { played: number; perDay: number; sample: number }>();
-    const players = this.db.playerCountsByPlatform();
+    const tiers = new Map<string, Map<number, number>>(); // sunucu -> kademe -> listedeki oyuncu
+    for (const r of this.db.playerCountsByTier()) {
+      const m = tiers.get(r.platform) ?? new Map<number, number>();
+      m.set(r.tier, r.n);
+      tiers.set(r.platform, m);
+    }
+    const perPlatform = new Map<string, PlatformEstimate>();
     for (const patch of patches) {
       const platforms = [...this.bounds.values()].filter((b) => b.patch === patch).map((b) => b.platform);
       const counts = this.db.patchMatchCounts(patch);
-      for (const pl of platforms) this.patchCounts.set(pl, counts.get(pl) ?? { matches: 0, timelines: 0 });
-      const samples = new Map(this.db.sampleStats(patch).map((x) => [x.platform, x]));
-      const since = new Map<string, number>();
+      for (const pl of platforms) this.patchCounts.set(pl, counts.get(pl) ?? { matches: 0, eligible: 0, timelines: 0 });
+      const samples = this.db.sampleStats(patch);
       for (const pl of platforms) {
-        const done = Number(this.db.getMeta(`crawl_done:${pl}`));
-        if (done) since.set(pl, done);
-      }
-      const inv = this.db.inverseKnown(patch, since);
-      for (const pl of platforms) {
-        const start = this.patchStart(pl);
-        const s = samples.get(pl);
-        const k = inv.get(pl);
-        const n = players.get(pl) ?? 0;
-        if (start === undefined || !s || s.players < ESTIMATE_MIN_PLAYERS || s.exposure <= 0 || !k || k.n < ESTIMATE_MIN_MATCHES || !n) continue;
-        const rate = s.games / s.exposure; // oyuncu başına saniyede maç
-        perPlatform.set(pl, { played: rate * n * Math.max(0, nowSec - start) * k.mean, perDay: rate * n * 86_400 * k.mean, sample: s.players });
+        const est = this.estimatePlatform(
+          pl,
+          patch,
+          samples.filter((s) => s.platform === pl),
+          tiers.get(pl),
+          nowSec,
+        );
+        if (est) perPlatform.set(pl, est);
       }
     }
     this.estimates = new Map();
     for (const r of ROUTES) {
-      const withPlayers = r.platforms.filter((p) => (players.get(p.id) ?? 0) > 0);
-      const est = withPlayers.map((p) => perPlatform.get(p.id)).filter((x): x is { played: number; perDay: number; sample: number } => !!x);
+      const withPlayers = r.platforms.filter((p) => tiers.has(p.id));
+      const est = withPlayers.map((p) => perPlatform.get(p.id)).filter((x): x is PlatformEstimate => !!x);
       if (!est.length) continue;
+      const sum = (k: keyof PlatformEstimate) => est.reduce((a, x) => a + x[k], 0);
       this.estimates.set(r.id, {
-        played: Math.round(est.reduce((a, x) => a + x.played, 0)),
-        perDay: Math.round(est.reduce((a, x) => a + x.perDay, 0)),
-        sample: est.reduce((a, x) => a + x.sample, 0),
+        played: Math.round(sum('played')),
+        perDay: Math.round(sum('perDay')),
+        playedAny: Math.round(sum('playedAny')),
+        sample: sum('sample'),
         partial: est.length < withPlayers.length,
       });
     }
+  }
+
+  /**
+   * Bir sunucuda güncel yamada oynanan maç tahmini, kademe kademe:
+   *   kademenin oyun hızı (oyuncu başına saniyede maç) = örnekteki oyuncularının yama başından beri maçları / süreleri
+   *   oyuncuların oynadığı maç (oyuncu x maç) = Σ kademe hızı x kademedeki oyuncu x yamanın geçen süresi
+   *   farklı maç = bu x [Σ c_k / π(k)] / [Σ k c_k / π(k)]
+   * c_k: indirilen maçlardan içinde k Zümrüt+ oyuncu olanlar. Bir maç oyuncuları üzerinden bulunur; k oyunculu bir
+   * maçın bulunma olasılığı π(k) = 1 - (1 - f)^k (f: örneğe giren oyuncu oranı; f küçükken k ile orantılı).
+   * Analiz tanımı (en az 4 Zümrüt+) için pay yalnız k >= 4'leri toplar, en geniş tanım (en az 1) hepsini.
+   * Kademe kademe yapılması, örnek kademelere nüfusla orantılı dağılmasa da doğru sonuç verir.
+   */
+  private estimatePlatform(pl: string, patch: string, samples: SampleStats[], tiers: Map<number, number> | undefined, nowSec: number): PlatformEstimate | undefined {
+    const start = this.patchStart(pl);
+    const listDone = Number(this.db.getMeta(`crawl_done:${pl}`));
+    if (start === undefined || !listDone || !tiers) return undefined;
+    const n = [...tiers.values()].reduce((a, x) => a + x, 0);
+    const pooled = samples.reduce((a, s) => ({ players: a.players + s.players, games: a.games + s.games, exposure: a.exposure + s.exposure }), {
+      players: 0,
+      games: 0,
+      exposure: 0,
+    });
+    if (!n || pooled.players < ESTIMATE_MIN_PLAYERS || pooled.exposure <= 0) return undefined;
+    const pooledRate = pooled.games / pooled.exposure;
+    let rate = 0; // oyuncu x maç / sn, bütün liste
+    for (const [tier, count] of tiers) {
+      const s = samples.find((x) => x.tier === tier);
+      rate += count * (s && s.players >= TIER_MIN_SAMPLE && s.exposure > 0 ? s.games / s.exposure : pooledRate);
+    }
+    const dist = this.db.knownDistribution(patch, pl, listDone);
+    if ([...dist.values()].reduce((a, c) => a + c, 0) < ESTIMATE_MIN_MATCHES) return undefined;
+    const f = Math.min(1, pooled.players / n);
+    let perPlayerMatch = 0;
+    let any = 0;
+    let eligible = 0;
+    for (const [k, c] of dist) {
+      const found = 1 - Math.pow(1 - f, k);
+      perPlayerMatch += (k * c) / found;
+      any += c / found;
+      if (k >= ELO_MIN_KNOWN) eligible += c / found;
+    }
+    const elapsed = Math.max(0, nowSec - start);
+    return {
+      played: (rate * elapsed * eligible) / perPlayerMatch,
+      perDay: (rate * 86_400 * eligible) / perPlayerMatch,
+      playedAny: (rate * elapsed * any) / perPlayerMatch,
+      sample: pooled.players,
+    };
   }
 
   /** Son bir saatte indirilen maçın günlük karşılığı; tarayıcı bir saattir çalışmıyorsa yok. */
@@ -960,6 +1070,7 @@ export class Scanner {
         lastError: this.lastError.get(r.id),
         patchMatches: r.platforms.reduce((a, p) => a + (this.patchCounts.get(p.id)?.matches ?? 0), 0),
         patchTimelines: r.platforms.reduce((a, p) => a + (this.patchCounts.get(p.id)?.timelines ?? 0), 0),
+        patchEligible: r.platforms.reduce((a, p) => a + (this.patchCounts.get(p.id)?.eligible ?? 0), 0),
         estimate: this.estimates.get(r.id),
         downloadPerDay: this.downloadPerDay(r.id),
       };
@@ -1018,15 +1129,19 @@ export class Scanner {
     if (!enabled.length) return { state: 'off', message: 'Hiç bölge seçili değil.' };
     const homeRoute = ROUTES.find((r) => r.id === this.deps.home.region);
     const homeName = homeRoute ? `${homeRoute.label} (${homeRoute.platforms.find((p) => p.id === this.deps.home.platform)?.label ?? this.deps.home.platform} dahil)` : 'Kendi bölgen';
-    const { phase, inGame, client } = this.activity;
+    const { phase, inGame } = this.activity;
     const game = inGame || IN_GAME.has(phase);
     if (enabled.every((r) => r.share === 0)) {
       return { state: 'paused', message: game ? 'Maç sırasında tarama duruyor; maç bitince kendiliğinden devam eder.' : 'Kota şampiyon seçimindeki isteklerine ayrıldı; seçim bitince devam eder.' };
     }
     if (game) return { state: 'running', message: `Maç sırasında ${homeName} taranmıyor; diğer bölgeler devam ediyor.` };
     if (PRE_GAME.has(phase)) return { state: 'running', message: `Sıra ve şampiyon seçimi sırasında ${homeName} kotası senin isteklerine ayrıldı; diğer bölgeler devam ediyor.` };
-    if (client === 'connected' && enabled.some((r) => r.id === this.deps.home.region)) {
-      return { state: 'running', message: `Client açık: ${homeName} kotasının yarısı senin isteklerine ayrıldı.` };
+    const home = enabled.find((r) => r.id === this.deps.home.region);
+    if (home?.share === 0) {
+      return { state: 'running', message: `Başına döndün ya da client açıldı: ${homeName} kotası 2 dakika seçim ekranındaki isteklerine ayrıldı.` };
+    }
+    if (home?.share === SHARED_SHARE) {
+      return { state: 'running', message: `Client açık: ${homeName} kotasının yarısı seçim ekranındaki isteklerine ayrıldı. Bilgisayarın başında değilken tam hız.` };
     }
     return { state: 'running' };
   }

@@ -129,7 +129,7 @@ export class ScannerHost {
 
   activity(a: ScanActivity) {
     const cur = this.activityMsg?.activity;
-    if (cur && cur.phase === a.phase && cur.client === a.client && cur.inGame === a.inGame) return;
+    if (cur && cur.phase === a.phase && cur.client === a.client && cur.inGame === a.inGame && !!cur.away === !!a.away) return;
     this.activityMsg = { type: 'activity', activity: { ...a } };
     this.child?.postMessage(this.activityMsg);
   }

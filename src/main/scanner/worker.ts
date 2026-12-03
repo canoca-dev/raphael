@@ -3,10 +3,18 @@
 // uygulamanın geri kalanı takılmaz; çökerse ana süreç yeniden başlatır.
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { FromWorker, ToWorker } from '../../shared/scanner';
 import type { ScanDb } from './db';
 import type { Scanner } from './scanner';
+
+// Arka plan işi: maç sırasında da çalıştığı için oyunun ve arayüzün önüne geçmesin ("normalin altında" öncelik).
+try {
+  os.setPriority(os.constants.priority.PRIORITY_BELOW_NORMAL);
+} catch {
+  // önemsiz
+}
 
 const port = process.parentPort;
 const send = (m: FromWorker) => port.postMessage(m);
@@ -46,6 +54,7 @@ async function init(msg: Extract<ToWorker, { type: 'init' }>) {
     debugDir: msg.debugDir,
     dbPath: msg.dbPath,
     freeBytes: () => freeBytes(msg.dbPath),
+    returnQuietMs: msg.returnQuietMs,
   });
   if (pendingConfig) scanner.configure(pendingConfig);
   if (pendingActivity) scanner.setActivity(pendingActivity.activity);

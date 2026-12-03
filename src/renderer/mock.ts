@@ -158,10 +158,10 @@ const appInfo = (key: AppInfo['key']['status']): AppInfo => ({
   update: mockUpdate(),
   // Örnek sayılar; gerçek değerler tarayıcı çalışınca gelir.
   scanner: {
-    settings: { enabled: true, routes: ['europe', 'asia', 'americas', 'sea'], pauseInGame: true, diskLimitGb: 40, keepAwake: true },
+    settings: { enabled: true, routes: ['europe', 'asia', 'americas', 'sea'], pauseAllInGame: false, diskLimitGb: 40, keepAwake: true },
     status: {
       state: 'running',
-      message: 'Client açık: Avrupa (Türkiye dahil) kotasının yarısı senin isteklerine ayrıldı.',
+      message: 'Client açık: Avrupa (Türkiye dahil) kotasının yarısı seçim ekranındaki isteklerine ayrıldı. Bilgisayarın başında değilken tam hız.',
       routes: (['europe', 'asia', 'americas', 'sea'] as const).map((id, i) => ({
         id,
         enabled: true,
@@ -175,14 +175,18 @@ const appInfo = (key: AppInfo['key']['status']): AppInfo => ({
         platforms: 4,
         limitedToday: 0,
         patchMatches: 30000 * (i + 1),
-        patchTimelines: 29000 * (i + 1),
+        patchTimelines: 9500 * (i + 1),
+        patchEligible: 28500 * (i + 1),
         // Güneydoğu Asya: indirme oynanandan hızlı, kalan süre görünür.
-        estimate: id === 'sea' ? { played: 150_000, perDay: 15_000, sample: 300, partial: true } : { played: 400_000 * (i + 1), perDay: 40_000 * (i + 1), sample: 300, partial: false },
+        estimate:
+          id === 'sea'
+            ? { played: 150_000, perDay: 15_000, playedAny: 190_000, sample: 300, partial: true }
+            : { played: 400_000 * (i + 1), perDay: 40_000 * (i + 1), playedAny: 500_000 * (i + 1), sample: 300, partial: false },
         downloadPerDay: 28_000,
       })),
       totalMatches: 350_000,
       todayMatches: 10_000,
-      todayTimelines: 9800,
+      todayTimelines: 3300,
       matchWireBytes: 9 * 1024,
       matchRawBytes: 48 * 1024,
       timelineWireBytes: 52 * 1024,
