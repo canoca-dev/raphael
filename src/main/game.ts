@@ -17,14 +17,14 @@ import type { SpectatorGame } from './riot';
 // Bu aşamada isimler oyunda da göründüğü için gösterilebilir.
 
 export interface RosterPlayer {
-  puuid?: string;
+  puuid?: string; // Riot API kimliği (spectator'dan); client'ın PUUID'i değil
   riotId: string;
   team: TeamSide;
   championId: number;
   isMe: boolean;
 }
 
-/** state.players[index] için hangi oyuncunun istatistiği çekilecek. puuid arayüze gönderilmez. */
+/** state.players[index] için hangi oyuncunun istatistiği çekilecek. puuid: Riot API kimliği, arayüze gönderilmez. */
 export interface StatsLookup {
   index: number;
   puuid: string;

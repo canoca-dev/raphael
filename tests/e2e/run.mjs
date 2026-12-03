@@ -38,7 +38,14 @@ const send = (res, status, body) => {
 };
 
 // ---- Senaryo verisi ----
+// İki ayrı kimlik var. Client'ın (LCU) PUUID'i UUID biçimindedir ve yalnız client'ta geçer.
+// Riot API kimliği (puuid-...) Riot ID'den (account-v1) ya da spectator'dan gelir.
+// Sahte Riot API, gerçeği gibi UUID biçimindeki kimliği 400 ile reddeder.
 const ME = 'puuid-me';
+const LCU_ME = '6f1c2a9e-0d4b-4c1e-9a77-000000000001';
+const LCU_DUO = '6f1c2a9e-0d4b-4c1e-9a77-000000000002';
+const LCU_HIDDEN = '6f1c2a9e-0d4b-4c1e-9a77-000000000003';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const team = [
   { puuid: ME, riotId: 'cankut#TR1', championId: 64, teamId: 100 },
   { puuid: 'puuid-duo', riotId: 'Duo#TR1', championId: 103, teamId: 100 },
@@ -52,6 +59,12 @@ const team = [
   { puuid: 'puuid-e5', riotId: 'Isik#TR1', championId: 99, teamId: 200 },
 ];
 const HIDDEN = ['puuid-a3', 'puuid-a4', 'puuid-a5', 'puuid-e1', 'puuid-e2', 'puuid-e3', 'puuid-e4', 'puuid-e5'];
+// Seçim ekranında gizli oyuncular için Riot API'ye gitmemesi gerekenler: Riot API kimlikleri, client kimliği ve Riot ID'leri.
+const HIDDEN_IN_RIOT_CALLS = [
+  ...HIDDEN,
+  LCU_HIDDEN,
+  ...team.filter((t) => HIDDEN.includes(t.puuid)).map((t) => `/by-riot-id/${encodeURIComponent(t.riotId.split('#')[0])}/`),
+];
 const champKeys = { 64: ['LeeSin', 'Lee Sin'], 103: ['Ahri', 'Ahri'], 266: ['Aatrox', 'Aatrox'], 222: ['Jinx', 'Jinx'], 412: ['Thresh', 'Thresh'], 86: ['Garen', 'Garen'], 254: ['Vi', 'Vi'], 238: ['Zed', 'Zed'], 51: ['Caitlyn', 'Caitlyn'], 99: ['Lux', 'Lux'] };
 
 const world = { phase: 'Lobby', live: false };
@@ -61,9 +74,9 @@ const champSelect = {
   localPlayerCellId: 1,
   myTeam: [
     // Gizli oyuncu, client puuid'i sızdırsa bile uygulama kullanmamalı
-    { cellId: 0, championId: 266, puuid: 'puuid-a3', nameVisibilityType: 'HIDDEN', assignedPosition: 'top' },
-    { cellId: 1, championId: 64, puuid: ME, gameName: 'cankut', tagLine: 'TR1', assignedPosition: 'jungle', nameVisibilityType: 'VISIBLE' },
-    { cellId: 2, championId: 0, championPickIntent: 103, puuid: 'puuid-duo', gameName: 'Duo', tagLine: 'TR1', assignedPosition: 'middle', nameVisibilityType: 'VISIBLE' },
+    { cellId: 0, championId: 266, puuid: LCU_HIDDEN, nameVisibilityType: 'HIDDEN', assignedPosition: 'top' },
+    { cellId: 1, championId: 64, puuid: LCU_ME, gameName: 'cankut', tagLine: 'TR1', assignedPosition: 'jungle', nameVisibilityType: 'VISIBLE' },
+    { cellId: 2, championId: 0, championPickIntent: 103, puuid: LCU_DUO, gameName: 'Duo', tagLine: 'TR1', assignedPosition: 'middle', nameVisibilityType: 'VISIBLE' },
     { cellId: 3, championId: 0, puuid: '', assignedPosition: 'bottom', nameVisibilityType: 'HIDDEN' },
     { cellId: 4, championId: 412, puuid: '', assignedPosition: 'utility', nameVisibilityType: 'HIDDEN' },
   ],
@@ -90,9 +103,9 @@ const lcu = https.createServer(tls, (req, res) => {
   lcuFirstAt ??= Date.now();
   const url = req.url;
   if (url === '/lol-gameflow/v1/gameflow-phase') return send(res, 200, world.phase);
-  if (url === '/lol-summoner/v1/current-summoner') return send(res, 200, { puuid: ME, gameName: 'cankut', tagLine: 'TR1' });
+  if (url === '/lol-summoner/v1/current-summoner') return send(res, 200, { puuid: LCU_ME, gameName: 'cankut', tagLine: 'TR1' });
   if (url === '/lol-gameflow/v1/session') return send(res, 200, { gameData: { queue: { id: 420 } } });
-  if (url === '/lol-lobby/v2/lobby') return send(res, 200, { members: [{ puuid: ME }, { puuid: 'puuid-duo' }] });
+  if (url === '/lol-lobby/v2/lobby') return send(res, 200, { members: [{ puuid: LCU_ME }, { puuid: LCU_DUO }] });
   if (url === '/lol-champ-select/v1/session' && world.phase === 'ChampSelect') return send(res, 200, champSelect);
   if (url.startsWith('/lol-summoner/v2/summoners/puuid/')) return send(res, 200, { puuid: url.split('/').pop(), gameName: 'Sizinti', tagLine: 'X' });
   return send(res, 404, { message: 'yok' });
@@ -228,6 +241,7 @@ function handleScan(req, res, host, p, url) {
 
 // ---- Sahte Riot API + Data Dragon ----
 const riotCalls = [];
+const lcuIdCalls = []; // Riot API'ye giden client (LCU) kimlikleri: hep boş kalmalı
 const riot = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
@@ -241,7 +255,20 @@ const riot = http.createServer((req, res) => {
   }
   if (p.endsWith('/item.json')) return send(res, 200, { data: { 1055: { gold: { total: 450 } }, 3031: { gold: { total: 3450 } } } });
   if (req.headers['x-riot-token'] !== 'RGAPI-00000000-0000-0000-0000-000000000000') return send(res, 403, {});
+  // Gerçek Riot API client'ın (LCU) PUUID'ini tanımaz: 400 döner.
+  const idInPath = /\/by-(?:puuid|summoner)\/([^/]+)/.exec(p)?.[1];
+  if (idInPath && UUID.test(decodeURIComponent(idInPath))) {
+    lcuIdCalls.push(req.url);
+    return send(res, 400, { status: { message: 'Bad Request - Exception decrypting', status_code: 400 } });
+  }
   if (p === '/lol/status/v4/platform-data') return send(res, 200, { id: 'TR1', name: 'Turkey', maintenances: [], incidents: [] });
+  if ((m = /^\/riot\/account\/v1\/accounts\/by-riot-id\/([^/]+)\/([^/]+)$/.exec(p))) {
+    const riotId = `${decodeURIComponent(m[1])}#${decodeURIComponent(m[2])}`.toLowerCase();
+    const who = team.find((t) => t.riotId.toLowerCase() === riotId);
+    if (!who) return send(res, 404, { status: { message: 'Data not found', status_code: 404 } });
+    const [gameName, tagLine] = who.riotId.split('#');
+    return send(res, 200, { puuid: who.puuid, gameName, tagLine });
+  }
   if ((m = /^\/lol\/league\/v4\/entries\/by-puuid\/(.+)$/.exec(p))) {
     const tiers = ['GOLD', 'PLATINUM', 'SILVER', 'EMERALD', 'DIAMOND'];
     const i = team.findIndex((t) => t.puuid === m[1]);
@@ -381,7 +408,8 @@ try {
   const csText = await main.locator('main').innerText();
   check(csText.includes('Takım arkadaşı 1') && csText.includes('Takım arkadaşı 4'), 'Gizli oyuncular "Takım arkadaşı N" olarak görünüyor');
   check(!csText.includes('Sizinti'), 'Gizli oyuncunun adı client\'tan sorulmadı');
-  check(!riotCalls.some((c) => HIDDEN.some((h) => c.includes(h))), 'Seçim ekranında gizli oyuncular için Riot API\'ye hiç istek atılmadı');
+  check(!riotCalls.some((c) => HIDDEN_IN_RIOT_CALLS.some((h) => c.includes(h))), 'Seçim ekranında gizli oyuncular için Riot API\'ye hiç istek atılmadı');
+  check(riotCalls.some((c) => c.includes('/accounts/by-riot-id/cankut/TR1')), 'Kendi Riot API kimliğin Riot ID\'nden (account-v1) bulundu');
   check(csText.includes('Garen') && csText.includes('Zed'), 'Rakip seçimleri görünüyor');
   check(csText.includes('Yasuo'), 'Yasaklar görünüyor');
   check((await main.locator('.comp h2').count()) === 1 && csText.includes('Üst · Aatrox · Juggernaut'), 'Kompozisyon analizi ve sınıflar görünüyor');
@@ -428,9 +456,9 @@ try {
   const finalText = await main.locator('main').innerText();
   check(finalText.includes('Rakipte 2 suikastçı ya da dalıcı var (Vi, Zed)'), 'Uyarı hangi şampiyonlara dayandığını yazıyor');
   check(finalText.includes('Juggernaut · muhtemelen üst'), 'Rakip Garen için rol tahmini üst');
-  const leaked = [...HIDDEN, ...team.filter((t) => HIDDEN.includes(t.puuid)).map((t) => t.riotId), 'Sizinti'].filter((x) => finalText.includes(x));
+  const leaked = [...HIDDEN, LCU_HIDDEN, ...team.filter((t) => HIDDEN.includes(t.puuid)).map((t) => t.riotId), 'Sizinti'].filter((x) => finalText.includes(x));
   check(leaked.length === 0, 'Seçim ekranında gizli oyunculardan hiçbir ad ya da kimlik görünmüyor');
-  check(!riotCalls.some((c) => HIDDEN.some((h) => c.includes(h))), 'Seçim sırası boyunca gizli oyuncular için Riot API\'ye istek atılmadı');
+  check(!riotCalls.some((c) => HIDDEN_IN_RIOT_CALLS.some((h) => c.includes(h))), 'Seçim sırası boyunca gizli oyuncular için Riot API\'ye istek atılmadı');
   await main.screenshot({ path: path.join(outDir, '1-secim-ekrani.png'), fullPage: true });
 
   // 2b) Dünya tarayıcısı seçim ekranında kendi bölgendeki kotayı sana bırakır
@@ -508,6 +536,7 @@ try {
   console.log(`     Ana pencere kapatılınca: ${mainAlive.length ? (mainAlive[0] ? 'açık' : 'gizlendi, tepside çalışıyor') : 'uygulama kapandı (bu ortamda tepsi yok)'}`);
 
   check(lcuUnauthorized === 0, 'Client\'a her istekte doğru şifre gönderildi');
+  check(lcuIdCalls.length === 0, `Riot API'ye client'ın (LCU) PUUID'i hiç gitmedi (${lcuIdCalls.length})`);
   check(scanLimited === 0, `Tarayıcı hiç kota aşımı (429) almadı (${scanCalls.length} istek)`);
   check(scanDownloads.size > 0 && Math.max(...scanDownloads.values()) === 1, `Her maç bir kez indirildi (${scanDownloads.size} maç)`);
   check(scanTimelines.size > 0 && Math.max(...scanTimelines.values()) === 1, `Her timeline bir kez indirildi (${scanTimelines.size} timeline)`);

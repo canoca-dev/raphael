@@ -36,14 +36,26 @@ export function match(id: string, queueId: number, players: { puuid: string; cha
   };
 }
 
-/** Riot API'nin küçük bir sahtesi. Gelen tüm yolları kaydeder. */
-export function fakeRiot(opts: { spectator?: unknown; failAll?: number } = {}) {
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+/** Client'ın (LCU) PUUID'i UUID biçimindedir (36 karakter). Riot API'nin kimliği bu biçimde değildir. */
+export const LCU_PUUID = new RegExp(UUID, 'i');
+const ONLY_LCU_PUUID = new RegExp(`^${UUID}$`, 'i');
+
+/**
+ * Riot API'nin küçük bir sahtesi. Gelen tüm yolları kaydeder.
+ * Gerçeği gibi client'ın (LCU) PUUID'ini tanımaz, 400 döner. Riot ID "Ad#Etiket" için "acc-Ad" kimliğini verir.
+ */
+export function fakeRiot(opts: { spectator?: unknown; failAll?: number; missingAccounts?: string[] } = {}) {
   const calls: string[] = [];
   const fetchImpl = (async (input: string | URL | Request) => {
     const url = new URL(String(input));
     const path = url.pathname + url.search;
     calls.push(path);
     if (opts.failAll) return json({ status: { message: 'Forbidden' } }, opts.failAll);
+    const id = /\/by-(?:puuid|summoner)\/([^/]+)/.exec(url.pathname)?.[1];
+    if (id && ONLY_LCU_PUUID.test(decodeURIComponent(id))) {
+      return json({ status: { message: 'Bad Request - Exception decrypting', status_code: 400 } }, 400);
+    }
     let m: RegExpExecArray | null;
     if ((m = /^\/lol\/league\/v4\/entries\/by-puuid\/([^/?]+)/.exec(url.pathname))) {
       return json([{ queueType: 'RANKED_SOLO_5x5', tier: 'GOLD', rank: 'II', leaguePoints: 40, wins: 30, losses: 20 }]);
@@ -62,7 +74,9 @@ export function fakeRiot(opts: { spectator?: unknown; failAll?: number } = {}) {
       return opts.spectator ? json(opts.spectator) : json({ status: { message: 'not found' } }, 404);
     }
     if ((m = /^\/riot\/account\/v1\/accounts\/by-riot-id\/([^/]+)\/([^/]+)$/.exec(url.pathname))) {
-      return json({ puuid: `acc-${decodeURIComponent(m[1])}`, gameName: decodeURIComponent(m[1]), tagLine: m[2] });
+      const name = decodeURIComponent(m[1]);
+      if (opts.missingAccounts?.includes(name)) return json({ status: { message: 'Data not found' } }, 404);
+      return json({ puuid: `acc-${name}`, gameName: name, tagLine: decodeURIComponent(m[2]) });
     }
     return json({ status: { message: 'unknown' } }, 404);
   }) as typeof fetch;
