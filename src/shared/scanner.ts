@@ -214,6 +214,8 @@ export type ToWorker =
       dbPath: string;
       home: { platform: string; region: string };
       testBaseUrl?: string;
+      /** Yalnızca otomatik testler için: başına dönüş ve client açılışından sonraki sessiz süreyi kısaltır (ms). */
+      returnQuietMs?: number;
       debugDir?: string;
     }
   | { type: 'config'; key?: string; settings: ScannerSettings; /** Ana sürecin anahtar kontrolü (ok ise reddedilmiş anahtar yeniden denenir) */ keyStatus?: string }

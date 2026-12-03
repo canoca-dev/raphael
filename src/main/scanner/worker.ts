@@ -54,6 +54,7 @@ async function init(msg: Extract<ToWorker, { type: 'init' }>) {
     debugDir: msg.debugDir,
     dbPath: msg.dbPath,
     freeBytes: () => freeBytes(msg.dbPath),
+    returnQuietMs: msg.returnQuietMs,
   });
   if (pendingConfig) scanner.configure(pendingConfig);
   if (pendingActivity) scanner.setActivity(pendingActivity.activity);

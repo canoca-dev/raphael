@@ -129,6 +129,8 @@ export interface ScannerDeps {
   dbPath?: string;
   /** Veritabanının bulunduğu diskteki boş yer (bayt). */
   freeBytes?: () => number | undefined;
+  /** Başına döndükten ya da client açıldıktan sonra kendi bölgende sessiz kalınan süre (ms). Yalnız testler kısaltır. */
+  returnQuietMs?: number;
 }
 
 type Estimate = NonNullable<RouteStatus['estimate']>;
@@ -247,7 +249,9 @@ export class Scanner {
   setActivity(a: ScanActivity) {
     const prev = this.activity;
     // Başına döndün ya da client açıldı: birazdan oynayabilirsin, kendi bölgende kota penceresi boşalsın.
-    if ((prev.away && !a.away) || (prev.client !== 'connected' && a.client === 'connected')) this.homeQuietUntil = this.clock.now() + RETURN_QUIET_MS;
+    if ((prev.away && !a.away) || (prev.client !== 'connected' && a.client === 'connected')) {
+      this.homeQuietUntil = this.clock.now() + (this.deps.returnQuietMs ?? RETURN_QUIET_MS);
+    }
     this.activity = a;
     this.waker.wake();
     this.emitStatus(true);

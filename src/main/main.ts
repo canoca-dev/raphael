@@ -579,6 +579,7 @@ function startScanner() {
       dbPath: path.join(scannerDir(), 'matches.db'),
       home: { platform: envConfig.platform, region: envConfig.region },
       testBaseUrl: process.env.RAPHAEL_RIOT_BASE_URL, // yalnızca otomatik testler için
+      returnQuietMs: Number(process.env.RAPHAEL_RETURN_QUIET_MS) || undefined, // yalnızca otomatik testler için
       debugDir: envConfig.debug ? path.join(app.getPath('userData'), 'debug') : undefined,
     },
     onStatus: pushApp,

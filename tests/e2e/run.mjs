@@ -81,11 +81,13 @@ const extraChamps = { 91: ['Talon', 'Talon'], 134: ['Syndra', 'Syndra'], 89: ['L
 // ---- Sahte LoL client (LCU) ----
 const TOKEN = 'e2e-token';
 let lcuUnauthorized = 0;
+let lcuFirstAt; // uygulamanın client'a ilk ulaştığı an (client bundan hemen sonra "bağlı" sayılır)
 const lcu = https.createServer(tls, (req, res) => {
   if (req.headers.authorization !== 'Basic ' + Buffer.from(`riot:${TOKEN}`).toString('base64')) {
     lcuUnauthorized++;
     return send(res, 401, {});
   }
+  lcuFirstAt ??= Date.now();
   const url = req.url;
   if (url === '/lol-gameflow/v1/gameflow-phase') return send(res, 200, world.phase);
   if (url === '/lol-summoner/v1/current-summoner') return send(res, 200, { puuid: ME, gameName: 'cankut', tagLine: 'TR1' });
@@ -129,6 +131,11 @@ const livePort = await listen(liveServer);
 // Tarayıcı istekleri adresin önüne sunucu/bölge adı eklenerek gelir: /europe/lol/match/v5/...
 const SCAN_HOSTS = ['americas', 'europe', 'asia', 'sea', 'br1', 'eun1', 'euw1', 'jp1', 'kr', 'la1', 'la2', 'me1', 'na1', 'oc1', 'ru', 'sg2', 'tr1', 'tw2', 'vn2'];
 const PLATFORMS = SCAN_HOSTS.slice(4);
+const isHome = (host) => host === 'europe' || host === 'tr1'; // senin bölgen ve sunucun
+const OTHER_ROUTES = ['americas', 'asia', 'sea'];
+// Client açılınca (ya da bilgisayarın başına dönünce) tarayıcı kendi bölgende bir süre hiç istek atmaz. Uygulamada
+// 2 dk; test kısa sürsün diye RAPHAEL_RETURN_QUIET_MS ile kısaltılır.
+const RETURN_QUIET_MS = 15_000;
 const scanCalls = [];
 const scanDownloads = new Map();
 const scanTimelines = new Map();
@@ -280,6 +287,7 @@ const app = await electron.launch({
     RAPHAEL_RIOT_BASE_URL: riotBase,
     RAPHAEL_DDRAGON_BASE_URL: riotBase,
     RAPHAEL_USER_DATA: userData,
+    RAPHAEL_RETURN_QUIET_MS: String(RETURN_QUIET_MS),
   },
 });
 
@@ -288,6 +296,8 @@ const check = (ok, msg) => {
   console.log(`${ok ? 'OK  ' : 'HATA'} ${msg}`);
   if (!ok) failures.push(msg);
 };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sec = (ms) => (ms / 1000).toFixed(1);
 
 try {
   // İki pencere var (ana pencere ve oyun içi pencere); ana pencereyi adresinden bul.
@@ -347,6 +357,20 @@ try {
   check(true, 'Client bulundu (lockfile ile)');
   const hotkeyRegistered = () => app.evaluate(({ globalShortcut }) => globalShortcut.isRegistered('Control+Z'));
   check(!(await hotkeyRegistered()), 'Oyun dışında Ctrl+Z kaydedilmedi (diğer programlarda geri alma çalışır)');
+
+  // 1b) Client açılınca tarayıcı kendi bölgende RETURN_QUIET_MS boyunca istek atmaz (kota penceresi boşalsın, seçim
+  // ekranına kadar sana yer kalsın), diğer bölgelerde hemen başlar. Sonra kendi bölgende de sürer; seçim ekranındaki
+  // duruşun görülebilmesi için o istekler başlayana kadar beklenir.
+  for (let i = 0; i < 160 && !scanCalls.some((c) => c.host === 'europe' && c.t > Date.now() - 5000); i++) await sleep(250);
+  const firstScanAt = Math.min(...scanCalls.map((c) => c.t));
+  // Client'ın "bağlı" sayılması ilk yanıttan birkaç ms sonra; havadaki bir istek için 2 sn pay.
+  const homeAfterConnect = scanCalls.filter((c) => isHome(c.host) && c.t > lcuFirstAt + 2000).map((c) => c.t);
+  const firstHomeAt = homeAfterConnect.length ? Math.min(...homeAfterConnect) : Infinity;
+  check(firstScanAt < lcuFirstAt + RETURN_QUIET_MS - 3000, `Tarayıcı client açıldıktan ${sec(firstScanAt - lcuFirstAt)} sn sonra başladı (aşağıdaki kontrol anlamlı)`);
+  check(
+    Number.isFinite(firstHomeAt) && firstHomeAt >= lcuFirstAt + RETURN_QUIET_MS - 250,
+    `Client açılınca tarayıcı kendi bölgende ${sec(RETURN_QUIET_MS)} sn bekledi, sonra devam etti (ilk istek ${sec(firstHomeAt - lcuFirstAt)} sn sonra)`,
+  );
 
   // 2) Dereceli seçim ekranı
   world.phase = 'ChampSelect';
@@ -457,8 +481,13 @@ try {
     await overlay.screenshot({ path: path.join(outDir, '4-oyun-ici-pencere.png') });
   } else check(false, 'Oyun içi pencere bulunamadı');
 
+  // Maç sırasında kendi bölgen durur; diğer bölgelerin kotası seninkinden ayrı, onlar sürer (3 Aralık kararı).
+  for (let i = 0; i < 40 && !scanCalls.some((c) => c.t > gameAt + 3000 && OTHER_ROUTES.includes(c.host)); i++) await sleep(250);
   const scanInGame = scanCalls.filter((c) => c.t > gameAt + 3000);
-  check(scanInGame.length === 0, `Maç sırasında tarayıcı hiçbir bölgeye istek atmadı (${scanInGame.length})`);
+  const homeInGame = scanInGame.filter((c) => isHome(c.host));
+  check(homeInGame.length === 0, `Maç sırasında tarayıcı kendi bölgene (Avrupa/TR) istek atmadı (${homeInGame.length})`);
+  const otherInGame = scanInGame.filter((c) => OTHER_ROUTES.includes(c.host));
+  check(otherInGame.length > 0, `Maç sırasında diğer bölgeler taramaya devam etti (${otherInGame.length} istek)`);
 
   // 5) Oyun bitti
   world.live = false;
